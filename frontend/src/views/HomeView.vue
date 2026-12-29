@@ -16,9 +16,15 @@ const busyId = ref<string | null>(null)
 const error = ref('')
 const search = ref('')
 const statusFilter = ref('')
+const kindFilter = ref('')
+const groupFilter = ref('')
+const availableGroups = ref<string[]>([])
 const pagination = ref<Pagination>({ page: 1, pageSize: 20, total: 0, totalPages: 1 })
 const displayedScope = ref('')
 let requestSequence = 0
+
+const hasActiveFilter = computed(() => Boolean(search.value.trim() || statusFilter.value || kindFilter.value || groupFilter.value))
+const showFilterBar = computed(() => session.isAllCustomers || pagination.value.total > 1 || hasActiveFilter.value)
 
 const greeting = computed(() => {
   const hour = new Date().getHours()
@@ -45,11 +51,14 @@ async function load(): Promise<void> {
       page: String(pagination.value.page), pageSize: String(pagination.value.pageSize),
     })
     if (!session.isAllCustomers && customerId) query.set('customerId', customerId)
-    if (session.isAllCustomers && search.value.trim()) query.set('search', search.value.trim())
-    if (session.isAllCustomers && statusFilter.value) query.set('status', statusFilter.value)
+    if (search.value.trim()) query.set('search', search.value.trim())
+    if (statusFilter.value) query.set('status', statusFilter.value)
+    if (kindFilter.value) query.set('kind', kindFilter.value)
+    if (groupFilter.value) query.set('group', groupFilter.value)
     const result = await apiRequest<Paginated<CustomerFeature>>(`/api/customer-features?${query}`)
     if (sequence !== requestSequence) return
     features.value = result.items
+    availableGroups.value = result.groups ?? []
     pagination.value = result.pagination
     displayedScope.value = session.isAllCustomers ? 'all' : customerId ?? ''
   } catch (reason) {
@@ -61,6 +70,14 @@ async function load(): Promise<void> {
 }
 
 function applyFilters(): void { pagination.value.page = 1; void load() }
+function resetFilters(): void {
+  search.value = ''
+  statusFilter.value = ''
+  kindFilter.value = ''
+  groupFilter.value = ''
+  pagination.value.page = 1
+  void load()
+}
 function changePage(page: number, pageSize: number): void { pagination.value = { ...pagination.value, page, pageSize }; void load() }
 
 async function replaceDataSource(feature: CustomerFeature, event: Event): Promise<void> {
@@ -73,6 +90,7 @@ async function replaceDataSource(feature: CustomerFeature, event: Event): Promis
     const body = new FormData(); body.append('file', file)
     await apiRequest(`/api/customer-features/${feature.id}/data-source`, { method: 'PUT', body })
     await load()
+    void session.reloadSidebarApps()
     notify.success('数据源已替换', { description: `${feature.customerName} · ${feature.name} · ${file.name}` })
   } catch (reason) {
     error.value = reason instanceof ApiError ? reason.message : '数据源替换失败'
@@ -113,12 +131,24 @@ function formatBytes(value: number): string {
   return `${(value / 1024 / 1024).toFixed(1)} MiB`
 }
 
+function openAppPage(feature: CustomerFeature): void {
+  if (session.isAllCustomers) {
+    session.selectCustomer(feature.customerId)
+  }
+  void router.push(`/apps/${feature.definitionId}`)
+}
+
+function capabilityLabel(feature: CustomerFeature): string | null {
+  if (!feature.hasApp) return null
+  return feature.hasJob === false ? '应用页面' : '任务 + 页面'
+}
+
 
 watch([() => session.currentCustomerId, () => session.customerScopeMode], () => {
-  if (!session.isAllCustomers) {
-    search.value = ''
-    statusFilter.value = ''
-  }
+  search.value = ''
+  statusFilter.value = ''
+  kindFilter.value = ''
+  groupFilter.value = ''
   pagination.value.page = 1
   void load()
 }, { immediate: true })
@@ -133,7 +163,16 @@ watch([() => session.currentCustomerId, () => session.customerScopeMode], () => 
       <article class="metric-card"><span>满足运行条件</span><strong>{{ readyCount }}</strong><p>当前页可立即运行的功能</p></article>
       <article class="metric-card"><span>{{ session.isAllCustomers ? '客户范围' : '当前客户' }}</span><strong class="metric-card__name">{{ session.isAllCustomers ? `${session.customers.length} 个客户` : session.currentCustomer?.name ?? '—' }}</strong><p>后端会在每次请求重新校验权限</p></article>
     </div>
-    <form v-if="session.isAllCustomers" class="content-card dashboard-filter" @submit.prevent="applyFilters"><label class="field"><span>搜索</span><input v-model="search" placeholder="客户名称或功能名称" /></label><label class="field"><span>状态</span><select v-model="statusFilter"><option value="">全部状态</option><option value="ACTIVE">可运行</option><option value="WAITING_DATA_SOURCE">等待数据源</option><option value="DEPENDENCY_FAILED">依赖失败</option><option value="DISABLED">已停用</option></select></label><button class="primary-button" type="submit" :disabled="loading">查询</button></form>
+    <form v-if="showFilterBar" class="content-card dashboard-filter dashboard-filter--extended" @submit.prevent="applyFilters">
+      <label class="field"><span>搜索</span><input v-model="search" :placeholder="session.isAllCustomers ? '客户名称、功能名称或分组' : '功能名称、标识或分组'" /></label>
+      <label class="field"><span>形态</span><select v-model="kindFilter" @change="applyFilters"><option value="">全部形态</option><option value="app">包含交互页面</option><option value="job_only">纯后台任务</option></select></label>
+      <label class="field"><span>业务分组</span><select v-model="groupFilter" @change="applyFilters"><option value="">全部分组</option><option v-for="grp in availableGroups" :key="grp" :value="grp">{{ grp }}</option><option value="__ungrouped__">未分组</option></select></label>
+      <label class="field"><span>状态</span><select v-model="statusFilter" @change="applyFilters"><option value="">全部状态</option><option value="ACTIVE">可运行</option><option value="WAITING_DATA_SOURCE">等待数据源</option><option value="DEPENDENCY_FAILED">依赖失败</option><option value="DISABLED">已停用</option></select></label>
+      <div class="dashboard-filter__actions">
+        <button class="primary-button" type="submit" :disabled="loading">查询</button>
+        <button v-if="hasActiveFilter" class="secondary-button" type="button" :disabled="loading" @click="resetFilters">重置</button>
+      </div>
+    </form>
     <p v-if="error" class="form-error page-error">{{ error }}</p>
     <div class="dashboard-results" :class="{ 'dashboard-results--loading': loading || !scopeReady }">
       <div v-if="loading" class="dashboard-loading" role="status">正在切换客户范围…</div>
@@ -142,11 +181,12 @@ watch([() => session.currentCustomerId, () => session.customerScopeMode], () => 
         <article v-if="!loading && features.length === 0" :key="`empty-${displayedScope}`" class="content-card empty-state-card"><div class="empty-icon">⌘</div><h2>当前范围还没有功能</h2><p>{{ session.isAdmin ? '可以到「功能管理」登记新功能包，或把已有功能复制给当前客户。' : '请联系管理员登记功能。' }}</p></article>
         <div v-else :key="`${displayedScope}-${pagination.page}`" class="feature-grid">
           <article v-for="feature in features" :key="feature.id" class="content-card feature-card">
-            <div class="feature-card__header"><div><span v-if="session.isAllCustomers" class="customer-badge">客户：{{ feature.customerName }}</span><h2>{{ feature.name }}</h2></div><span class="status-pill" :class="feature.status === 'ACTIVE' ? 'status-pill--on' : feature.status === 'DEPENDENCY_FAILED' ? 'status-pill--danger' : 'status-pill--warn'">{{ statusCopy[feature.status] }}</span></div>
+            <div class="feature-card__header"><div><span v-if="session.isAllCustomers" class="customer-badge">客户：{{ feature.customerName }}</span><span v-if="feature.group" class="group-badge">{{ feature.group }}</span><span v-if="capabilityLabel(feature)" class="capability-badge">{{ capabilityLabel(feature) }}</span><h2>{{ feature.name }}</h2></div><span class="status-pill" :class="feature.status === 'ACTIVE' ? 'status-pill--on' : feature.status === 'DEPENDENCY_FAILED' ? 'status-pill--danger' : 'status-pill--warn'">{{ statusCopy[feature.status] }}</span></div>
             <p class="feature-card__description">{{ feature.description || '未提供功能说明' }}</p>
             <dl class="feature-facts"><div><dt>配置</dt><dd>{{ feature.configurationComplete ? '已完整设置' : '仍有必填项未设置' }}</dd></div><div><dt>数据源</dt><dd v-if="feature.dataSource">{{ feature.dataSource.filename }} · 第 {{ feature.dataSource.revisionNumber }} 版 · {{ formatBytes(feature.dataSource.size) }}</dd><dd v-else>{{ feature.dataSourceSchema ? '尚未上传' : '此功能不使用数据源' }}</dd></div></dl>
             <div class="feature-actions">
-              <button class="primary-button" type="button" :disabled="!scopeReady || loading || busyId === feature.id || feature.status !== 'ACTIVE' || !feature.configurationComplete" @click="startRun(feature)">{{ busyId === feature.id ? '正在创建…' : '运行' }}</button>
+              <button v-if="feature.hasJob !== false" class="primary-button" type="button" :disabled="!scopeReady || loading || busyId === feature.id || feature.status !== 'ACTIVE' || !feature.configurationComplete" @click="startRun(feature)">{{ busyId === feature.id ? '正在创建…' : '运行' }}</button>
+              <button v-if="feature.hasApp && session.hasApp(feature.definitionId)" :class="feature.hasJob === false ? 'primary-button' : 'secondary-button'" type="button" :disabled="!scopeReady || loading || feature.status !== 'ACTIVE' || !feature.configurationComplete" @click="openAppPage(feature)">打开页面</button>
               <button v-if="feature.dataSource" class="secondary-button" type="button" :disabled="!scopeReady || loading" @click="downloadDataSource(feature)">下载数据源</button>
               <label v-if="feature.dataSourceSchema" class="secondary-button upload-button" :class="{ 'upload-button--disabled': !scopeReady || loading || busyId === feature.id }">{{ busyId === feature.id ? '上传中…' : '替换数据源' }}<input type="file" :accept="feature.dataSourceSchema.extensions.join(',')" :disabled="!scopeReady || loading || busyId === feature.id" @change="replaceDataSource(feature, $event)" /></label>
             </div>

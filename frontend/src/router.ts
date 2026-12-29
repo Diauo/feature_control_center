@@ -2,6 +2,8 @@ import { createRouter, createWebHistory } from 'vue-router'
 
 import { useSessionStore } from '@/stores/session'
 import AppShell from '@/components/AppShell.vue'
+import AppHostView from '@/views/AppHostView.vue'
+import AppsDirectoryView from '@/views/AppsDirectoryView.vue'
 import AuditView from '@/views/AuditView.vue'
 import CustomersView from '@/views/CustomersView.vue'
 import FeatureVersionsView from '@/views/FeatureVersionsView.vue'
@@ -43,6 +45,8 @@ export const router = createRouter({
       component: AppShell,
       children: [
         { path: '', component: HomeView, meta: { menu: 'workspace' } },
+        { path: 'apps', component: AppsDirectoryView },
+        { path: 'apps/:definitionId', component: AppHostView },
         { path: 'runs', component: RunsView, meta: { menu: 'runs' } },
         { path: 'runs/:requestId', component: RunDetailView, meta: { menu: 'runs' } },
         { path: 'schedules', component: SchedulesView, meta: { menu: 'schedules' } },

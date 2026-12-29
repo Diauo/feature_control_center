@@ -78,6 +78,7 @@ def main() -> int:
         event_token=payload["eventToken"],
         report_schema=payload.get("reportSchema"),
         report_max_items=payload.get("reportMaxItems", DEFAULT_REPORT_MAX_ITEMS),
+        storage_dir=payload.get("storageDir"),
     )
     try:
         module = _load_feature(Path(payload["packageDir"]).resolve())

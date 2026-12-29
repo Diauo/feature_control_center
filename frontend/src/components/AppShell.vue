@@ -2,30 +2,50 @@
 import {
   Building2,
   CalendarClock,
+  ChevronDown,
+  ChevronRight,
   History,
   LayoutDashboard,
+  LayoutGrid,
   LibraryBig,
+  Search,
   Settings,
   ShieldCheck,
+  Star,
   Users,
 } from '@lucide/vue'
 import { PanelLeftClose, PanelLeftOpen } from 'lucide'
 import { MorphIcon } from 'morphicons/vue'
 import { TooltipContent, TooltipPortal, TooltipProvider, TooltipRoot, TooltipTrigger } from 'reka-ui'
-import { computed, onBeforeUnmount, ref } from 'vue'
+import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 
+import CommandPalette from '@/components/CommandPalette.vue'
 import SearchCombobox from '@/components/SearchCombobox.vue'
+import { resolveAppIcon } from '@/lib/appIcons'
+import { syncAppPreferencesForUser, useAppPreferences } from '@/lib/appPreferences'
 import { useSessionStore } from '@/stores/session'
+import type { SidebarAppEntry } from '@/types'
 
 const session = useSessionStore()
 const route = useRoute()
 const router = useRouter()
+const { isPinned, togglePin, isGroupCollapsed, toggleGroup } = useAppPreferences()
+
 const mobileNavOpen = ref(false)
 const collapsed = ref(window.localStorage.getItem('fcc.sidebar.collapsed') === 'true')
 const sidebarTransitioning = ref(false)
 const openTooltipKey = ref<string | null>(null)
+const paletteOpen = ref(false)
 let transitionTimer: number | undefined
+
+watch(
+  () => session.user?.id,
+  (userId) => {
+    syncAppPreferencesForUser(userId)
+  },
+  { immediate: true },
+)
 
 const insecure = computed(() => window.location.protocol !== 'https:')
 const customerOptions = computed(() => [
@@ -43,6 +63,29 @@ const navCatalog = [
   { label: '系统设置', path: '/admin/settings', menu: 'settings', icon: Settings },
 ] as const
 const navItems = computed(() => navCatalog.filter((item) => session.hasMenu(item.menu)))
+
+const pinnedApps = computed(() =>
+  session.sidebarApps.filter((app) => isPinned(app.definitionId)),
+)
+const unpinnedApps = computed(() =>
+  session.sidebarApps.filter((app) => !isPinned(app.definitionId)),
+)
+
+const unpinnedGroups = computed(() => {
+  const buckets = new Map<string, SidebarAppEntry[]>()
+  for (const app of unpinnedApps.value) {
+    const grp = app.group?.trim() || '通用应用'
+    const list = buckets.get(grp) ?? []
+    list.push(app)
+    buckets.set(grp, list)
+  }
+  return Array.from(buckets.entries()).map(([group, items]) => ({ group, items }))
+})
+
+// Keep <=5 single-group apps clean and flat; auto-group when 2+ groups or >5 apps exist.
+const shouldGroupApps = computed(
+  () => unpinnedGroups.value.length > 1 || session.sidebarApps.length > 5,
+)
 
 async function signOut(): Promise<void> {
   await session.logout()
@@ -78,7 +121,26 @@ function finishSidebarTransition(event: TransitionEvent): void {
   sidebarTransitioning.value = false
 }
 
-onBeforeUnmount(() => window.clearTimeout(transitionTimer))
+function handleGlobalShortcut(event: KeyboardEvent): void {
+  if ((event.ctrlKey || event.metaKey) && event.key.toLowerCase() === 'k') {
+    event.preventDefault()
+    paletteOpen.value = !paletteOpen.value
+  }
+}
+
+function handleOpenPaletteEvent(): void {
+  paletteOpen.value = true
+}
+
+onMounted(() => {
+  window.addEventListener('keydown', handleGlobalShortcut)
+  window.addEventListener('fcc:open-palette', handleOpenPaletteEvent)
+})
+onBeforeUnmount(() => {
+  window.clearTimeout(transitionTimer)
+  window.removeEventListener('keydown', handleGlobalShortcut)
+  window.removeEventListener('fcc:open-palette', handleOpenPaletteEvent)
+})
 </script>
 
 <template>
@@ -107,6 +169,175 @@ onBeforeUnmount(() => window.clearTimeout(transitionTimer))
               <TooltipContent class="app-tooltip" side="right" :side-offset="9">{{ item.label }}</TooltipContent>
             </TooltipPortal>
           </TooltipRoot>
+
+          <template v-if="session.sidebarApps.length > 0">
+            <div class="sidebar-divider" aria-hidden="true"></div>
+            <div class="sidebar-section-head">
+              <span class="sidebar-section-label">业务应用</span>
+              <button
+                v-if="!collapsed"
+                class="sidebar-all-apps-link"
+                :class="{ 'sidebar-all-apps-link--active': route.path === '/apps' }"
+                type="button"
+                @click="navigate('/apps')"
+              >
+                全部 ({{ session.sidebarApps.length }})
+              </button>
+            </div>
+
+            <!-- Collapsed shortcut for App Directory -->
+            <TooltipRoot v-if="collapsed" :open="openTooltipKey === '/apps'" @update:open="updateTooltip('/apps', $event)">
+              <TooltipTrigger as-child>
+                <button
+                  class="nav-item"
+                  :class="{ 'nav-item--active': route.path === '/apps' }"
+                  type="button"
+                  aria-label="应用中心"
+                  @click="navigate('/apps')"
+                >
+                  <LayoutGrid class="nav-item__icon" :size="19" aria-hidden="true" />
+                  <span>应用中心</span>
+                </button>
+              </TooltipTrigger>
+              <TooltipPortal v-if="collapsed && !sidebarTransitioning && openTooltipKey === '/apps'">
+                <TooltipContent class="app-tooltip" side="right" :side-offset="9">应用中心 ({{ session.sidebarApps.length }})</TooltipContent>
+              </TooltipPortal>
+            </TooltipRoot>
+
+            <!-- Pinned favorite apps -->
+            <template v-if="pinnedApps.length > 0">
+              <div v-if="!collapsed" class="sidebar-sublabel">常用置顶</div>
+              <TooltipRoot
+                v-for="appItem in pinnedApps"
+                :key="`pin-${appItem.definitionId}`"
+                :open="openTooltipKey === `/apps/${appItem.definitionId}`"
+                @update:open="updateTooltip(`/apps/${appItem.definitionId}`, $event)"
+              >
+                <TooltipTrigger as-child>
+                  <div class="nav-app-row">
+                    <button
+                      class="nav-item nav-item--app"
+                      :class="{ 'nav-item--active': route.path === `/apps/${appItem.definitionId}` }"
+                      type="button"
+                      :aria-label="appItem.title"
+                      @click="navigate(`/apps/${appItem.definitionId}`)"
+                    >
+                      <component :is="resolveAppIcon(appItem.icon)" class="nav-item__icon nav-item__icon--visible" :size="17" aria-hidden="true" />
+                      <span>{{ appItem.title }}</span>
+                      <span
+                        v-if="!session.isAllCustomers && (appItem.status !== 'ACTIVE' || !appItem.configurationComplete)"
+                        class="nav-item__dot"
+                        title="此应用尚需配置或准备"
+                        aria-hidden="true"
+                      ></span>
+                    </button>
+                    <button
+                      v-if="!collapsed"
+                      type="button"
+                      class="nav-pin-toggle nav-pin-toggle--pinned"
+                      title="取消置顶"
+                      :aria-label="`取消置顶 ${appItem.title}`"
+                      @click.stop="togglePin(appItem.definitionId)"
+                    >
+                      <Star :size="13" aria-hidden="true" />
+                    </button>
+                  </div>
+                </TooltipTrigger>
+                <TooltipPortal v-if="collapsed && !sidebarTransitioning && openTooltipKey === `/apps/${appItem.definitionId}`">
+                  <TooltipContent class="app-tooltip" side="right" :side-offset="9">{{ appItem.title }}</TooltipContent>
+                </TooltipPortal>
+              </TooltipRoot>
+            </template>
+
+            <!-- Grouped collapsible apps when 2+ groups or >5 apps -->
+            <template v-if="shouldGroupApps && !collapsed">
+              <div v-for="bucket in unpinnedGroups" :key="bucket.group" class="sidebar-group">
+                <button
+                  type="button"
+                  class="sidebar-group-toggle"
+                  :aria-expanded="!isGroupCollapsed(bucket.group)"
+                  @click="toggleGroup(bucket.group)"
+                >
+                  <component :is="isGroupCollapsed(bucket.group) ? ChevronRight : ChevronDown" :size="13" aria-hidden="true" />
+                  <span>{{ bucket.group }}</span>
+                  <em>{{ bucket.items.length }}</em>
+                </button>
+                <div v-if="!isGroupCollapsed(bucket.group)" class="sidebar-group-items">
+                  <div v-for="appItem in bucket.items" :key="appItem.definitionId" class="nav-app-row">
+                    <button
+                      class="nav-item nav-item--app"
+                      :class="{ 'nav-item--active': route.path === `/apps/${appItem.definitionId}` }"
+                      type="button"
+                      :aria-label="appItem.title"
+                      @click="navigate(`/apps/${appItem.definitionId}`)"
+                    >
+                      <component :is="resolveAppIcon(appItem.icon)" class="nav-item__icon nav-item__icon--visible" :size="17" aria-hidden="true" />
+                      <span>{{ appItem.title }}</span>
+                      <span
+                        v-if="!session.isAllCustomers && (appItem.status !== 'ACTIVE' || !appItem.configurationComplete)"
+                        class="nav-item__dot"
+                        title="此应用尚需配置或准备"
+                        aria-hidden="true"
+                      ></span>
+                    </button>
+                    <button
+                      type="button"
+                      class="nav-pin-toggle"
+                      title="置顶到常用区"
+                      :aria-label="`置顶 ${appItem.title}`"
+                      @click.stop="togglePin(appItem.definitionId)"
+                    >
+                      <Star :size="13" aria-hidden="true" />
+                    </button>
+                  </div>
+                </div>
+              </div>
+            </template>
+
+            <!-- Flat list when <=5 single-group apps OR sidebar is collapsed -->
+            <template v-else>
+              <TooltipRoot
+                v-for="appItem in unpinnedApps"
+                :key="appItem.definitionId"
+                :open="openTooltipKey === `/apps/${appItem.definitionId}`"
+                @update:open="updateTooltip(`/apps/${appItem.definitionId}`, $event)"
+              >
+                <TooltipTrigger as-child>
+                  <div class="nav-app-row">
+                    <button
+                      class="nav-item nav-item--app"
+                      :class="{ 'nav-item--active': route.path === `/apps/${appItem.definitionId}` }"
+                      type="button"
+                      :aria-label="appItem.title"
+                      @click="navigate(`/apps/${appItem.definitionId}`)"
+                    >
+                      <component :is="resolveAppIcon(appItem.icon)" class="nav-item__icon nav-item__icon--visible" :size="17" aria-hidden="true" />
+                      <span>{{ appItem.title }}</span>
+                      <span
+                        v-if="!session.isAllCustomers && (appItem.status !== 'ACTIVE' || !appItem.configurationComplete)"
+                        class="nav-item__dot"
+                        title="此应用尚需配置或准备"
+                        aria-hidden="true"
+                      ></span>
+                    </button>
+                    <button
+                      v-if="!collapsed"
+                      type="button"
+                      class="nav-pin-toggle"
+                      title="置顶到常用区"
+                      :aria-label="`置顶 ${appItem.title}`"
+                      @click.stop="togglePin(appItem.definitionId)"
+                    >
+                      <Star :size="13" aria-hidden="true" />
+                    </button>
+                  </div>
+                </TooltipTrigger>
+                <TooltipPortal v-if="collapsed && !sidebarTransitioning && openTooltipKey === `/apps/${appItem.definitionId}`">
+                  <TooltipContent class="app-tooltip" side="right" :side-offset="9">{{ appItem.title }}</TooltipContent>
+                </TooltipPortal>
+              </TooltipRoot>
+            </template>
+          </template>
         </nav>
 
         <TooltipRoot :open="openTooltipKey === '__collapse__'" @update:open="updateTooltip('__collapse__', $event)">
@@ -130,7 +361,7 @@ onBeforeUnmount(() => window.clearTimeout(transitionTimer))
 
       <div v-if="mobileNavOpen" class="sidebar-scrim" @click="mobileNavOpen = false"></div>
 
-      <main class="main-area">
+      <main class="main-area" :class="{ 'main-area--app': route.path.startsWith('/apps/') && route.path !== '/apps' }">
         <div v-if="insecure" class="security-banner">当前是局域网 HTTP 模式。对公网开放前必须接入 HTTPS。</div>
         <header class="topbar">
           <div class="topbar-left">
@@ -147,6 +378,16 @@ onBeforeUnmount(() => window.clearTimeout(transitionTimer))
                 @update:model-value="session.selectCustomer"
               />
             </div>
+            <button
+              type="button"
+              class="quick-jump-trigger"
+              title="快捷跳转应用、菜单或客户 (Ctrl + K)"
+              @click="paletteOpen = true"
+            >
+              <Search :size="14" aria-hidden="true" />
+              <span>快捷跳转</span>
+              <kbd>Ctrl K</kbd>
+            </button>
           </div>
           <div class="profile-menu">
             <div class="avatar">{{ session.user?.displayName.slice(0, 1) }}</div>
@@ -157,7 +398,7 @@ onBeforeUnmount(() => window.clearTimeout(transitionTimer))
             <button class="text-button" type="button" @click="signOut">退出</button>
           </div>
         </header>
-        <div class="page-frame">
+        <div class="page-frame" :class="{ 'page-frame--app': route.path.startsWith('/apps/') && route.path !== '/apps' }">
           <RouterView v-slot="{ Component, route: currentRoute }">
             <Transition name="page" mode="out-in">
               <component :is="Component" :key="currentRoute.path" />
@@ -166,5 +407,7 @@ onBeforeUnmount(() => window.clearTimeout(transitionTimer))
         </div>
       </main>
     </div>
+
+    <CommandPalette :open="paletteOpen" :nav-items="navItems" @close="paletteOpen = false" />
   </TooltipProvider>
 </template>

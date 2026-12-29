@@ -1,6 +1,6 @@
 # 功能控制中心
 
-功能控制中心是面向多客户的 Python 功能运行平台。当前版本 `2.3.0` 支持业务员按菜单授权、功能与用户删除（保留历史运行与审计记录、可重新上传恢复），以及由业务脚本主动提交通用执行结果报表：运行记录可直接核对总数、成功数和失败数，详情页以中文展示逐条结论并导出 XLSX。单次报表明细默认上限为 60000，管理员可在系统设置中调整；平台仍不解释商品模型，也不接管失败项重试。
+功能控制中心是面向多客户的 Python 功能运行与可拔插微应用平台。当前版本 `2.4.0` 在业务员按菜单/微应用授权、功能与用户生命周期管理及通用结构化执行报表的基础上，新增**可拔插微应用底座（Mini-App Runtime）**、**多模块分组导航与 `Ctrl+K` 快捷跳转**，以及**安全自动升级、停用/启用、平台功能库一键开通与单版本/废弃定义精细化删除**。单次报表明细默认上限为 60000，管理员可在系统设置中调整；平台仍不解释商品模型，也不接管失败项重试。
 
 平台兼容旧式功能入口，但不会把商品、库存、失败项或网络重试收进平台领域；这些业务规则仍由甲方脚本负责。
 
@@ -20,10 +20,13 @@
 
 ### 功能、配置、文件和依赖
 
-- 功能定义、不可变版本、客户功能三层模型；
+- 功能定义、不可变版本、客户功能三层模型；支持可选不可变英文标识 `__meta__.key`（改名不断版本线）与业务分组 `__meta__.group`；
+- 支持**纯批处理**、**纯微应用**和**一包双能**三种功能包形态：通过 `__meta__.app` 与 `__meta__.storage` 声明交互式页面和客户级私有存储，由 Runner 内置隔离 App Host 按需托管并在 Web 同源沙箱 iframe 中展示；
+- 业务员除按菜单授权外，还可按微应用模块逐项显式授权（即时生效）；侧边栏支持应用自动按组折叠与星标置顶，并提供 `/apps`「应用中心」与全局 `Ctrl+K` 快捷跳转；
 - ZIP、7z、RAR、TAR、TAR+Gzip、TAR+Bzip2、TAR+XZ 全静态检查，不在 Web 中 import 上传代码；允许格式可在后台勾选；
 - 客户配置、客户独立数据源修订和默认文件复制；
-- 上传新版本不会静默切换客户当前版本或覆盖客户当前数据源；
+- 上传新版本默认不静默切换客户当前版本，可选勾选「上传且就绪后自动用于当前客户」（内置依赖、运行中任务与数据源兼容性三道守卫）；微应用运行期切换版本自动在顶部提示刷新；
+- 功能管理区分「停用/启用」「从当前客户移除」「删除此版本」与「平台功能库一键开通/恢复 / 彻底清理废弃定义」，全流程保留历史审计并需最近认证；
 - `requirements.txt` 使用独立虚拟环境，相同依赖指纹跨版本复用；
 - 功能包可携带 `wheels/*.whl`，可在后台切换离线依赖模式；
 - 依赖准备由 Runner 持久消费，上传立即返回 `PREPARING`，不占住 HTTP 请求；
@@ -285,23 +288,23 @@ rm -rf backend/app/web/static
 cp -R frontend/dist backend/app/web/static
 
 python -m build --wheel backend
-python -m pip download --only-binary=:all: --dest wheelhouse backend/dist/feature_control_center-2.3.1-py3-none-any.whl
+python -m pip download --only-binary=:all: --dest wheelhouse backend/dist/feature_control_center-2.4.1-py3-none-any.whl
 
 fcc-update-package build \
   --wheelhouse wheelhouse \
   --private-key /secure/offline/update-signing-private.pem \
-  --output feature-control-center-2.3.1-linux-x86_64.fcup \
-  --version 2.3.1 \
-  --compatible-from '>=2.3.0,<3.0.0' \
+  --output feature-control-center-2.4.1-linux-x86_64.fcup \
+  --version 2.4.1 \
+  --compatible-from '>=2.4.0,<3.0.0' \
   --platform linux_x86_64 \
   --python-version 3.14 \
-  --database-revision 0012_feature_deletion \
+  --database-revision 0014_feature_keys_and_groups \
   --notes-file release-notes.txt \
   --rollback-compatible
 ```
 
 `wheelhouse` 必须且只能包含一个目标版本的 `feature-control-center` wheel，并包含其全部间接依赖的兼容 wheel。生成工具不会覆盖已有文件。上传前应在同架构的全新交付容器副本上完成一次升级和回退演练。
-上面是从本版 `2.3.0` 制作后续版 `2.3.1` 的发布示例；制作实际版本时，必须同步替换 wheel 文件名、`--output`、`--version`、`--compatible-from` 和 `--database-revision`，不得直接照抄版本号。
+上面是从本版 `2.4.0` 制作后续版 `2.4.1` 的发布示例；制作实际版本时，必须同步替换 wheel 文件名、`--output`、`--version`、`--compatible-from` 和 `--database-revision`，不得直接照抄版本号。
 
 ## 登录状态为何可以保存
 

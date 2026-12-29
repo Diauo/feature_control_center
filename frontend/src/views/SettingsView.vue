@@ -497,6 +497,11 @@ function reauthDescription(): string {
           <label class="field"><span>单次报表明细上限</span><input v-model.number="values['runner.report_max_items']" type="number" min="1" max="1000000" /><small>默认 60000；修改只影响之后启动的任务。</small></label>
           <label class="field"><span>任务日志保留天数</span><input v-model.number="values['logs.retention_days']" type="number" min="0" max="3650" /><small>默认 180；0 表示不自动清理。</small></label><label class="field"><span>默认最长运行（秒）</span><input v-model.number="values['runner.default_max_runtime_seconds']" type="number" min="0" max="2592000" /><small>0 表示不设平台超时。</small></label>
         </div></SettingsSection>
+        <SettingsSection section-id="mini-apps" title="微应用宿主" description="交互页面隔离进程池、空闲回收与单次请求超时" :open="openSections.has('mini-apps')" @toggle="toggleSection('mini-apps')"><div class="form-grid">
+          <label class="field"><span>最大常驻微应用进程数</span><input v-model.number="values['apps.max_warm_workers']" type="number" min="1" max="32" /><small>默认 6；超出后自动淘汰最久未访问的微应用进程。</small></label>
+          <label class="field"><span>空闲自动回收（秒）</span><input v-model.number="values['apps.idle_timeout_seconds']" type="number" min="30" max="86400" /><small>默认 600 秒；无人访问后自动休眠释放内存。</small></label>
+          <label class="field"><span>接口请求超时（秒）</span><input v-model.number="values['apps.request_timeout_seconds']" type="number" min="3" max="300" /><small>默认 30 秒；控制单次微应用后端接口的最长等待时间。</small></label>
+        </div></SettingsSection>
         <SettingsSection section-id="platform-logs" title="平台程序日志与更新包" description="平台日志保留、容量与更新包上限" :open="openSections.has('platform-logs')" @toggle="toggleSection('platform-logs')"><div class="form-grid">
           <label class="field"><span>保留天数</span><input v-model.number="values['system_logs.retention_days']" type="number" min="1" max="3650" /><small>默认 180 天。</small></label>
           <label class="field"><span>可选容量上限（MiB）</span><input v-model.number="systemLogMaxMiB" type="number" min="0" max="1048576" /><small>0 表示不设容量限制；当天文件不会被容量策略删除。</small></label>

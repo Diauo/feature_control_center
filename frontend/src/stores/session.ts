@@ -2,7 +2,7 @@ import { computed, ref } from 'vue'
 import { defineStore } from 'pinia'
 
 import { apiRequest, clearCsrfToken, refreshCsrfToken, setCsrfToken } from '@/lib/api'
-import type { Customer, MenuKey, SessionPayload, UserSummary } from '@/types'
+import type { Customer, MenuKey, SessionPayload, SidebarAppEntry, UserSummary } from '@/types'
 
 const CUSTOMER_STORAGE_KEY = 'fcc:last-customer-id'
 const CUSTOMER_SCOPE_STORAGE_KEY = 'fcc:customer-scope'
@@ -10,17 +10,23 @@ const CUSTOMER_SCOPE_STORAGE_KEY = 'fcc:customer-scope'
 export const useSessionStore = defineStore('session', () => {
   const user = ref<UserSummary | null>(null)
   const customers = ref<Customer[]>([])
+  const sidebarApps = ref<SidebarAppEntry[]>([])
   const currentCustomerId = ref<string | null>(null)
   const customerScopeMode = ref<'customer' | 'all'>('customer')
   const initialized = ref(false)
   const setupRequired = ref(false)
   const systemName = ref('功能控制中心')
   const startupError = ref('')
+  let sidebarSequence = 0
 
   const isAuthenticated = computed(() => user.value !== null)
   const isAdmin = computed(() => user.value?.role === 'admin')
   function hasMenu(key: MenuKey): boolean {
     return user.value?.menuKeys?.includes(key) ?? false
+  }
+  function hasApp(definitionId: string): boolean {
+    if (isAdmin.value) return true
+    return user.value?.appDefinitionIds?.includes(definitionId) ?? false
   }
   const currentCustomer = computed(
     () => customers.value.find((customer) => customer.id === currentCustomerId.value) ?? null,
@@ -125,12 +131,36 @@ export const useSessionStore = defineStore('session', () => {
     const payload = await apiRequest<{ items: Customer[] }>('/api/customers')
     customers.value = payload.items
     selectAvailableCustomer()
+    await reloadSidebarApps()
+  }
+
+  async function reloadSidebarApps(): Promise<void> {
+    if (!user.value || user.value.mustChangePassword) {
+      sidebarApps.value = []
+      return
+    }
+    const sequence = ++sidebarSequence
+    const scope = customerScopeMode.value === 'all' ? 'all' : 'customer'
+    const customerId = currentCustomerId.value
+    if (scope === 'customer' && !customerId) {
+      sidebarApps.value = []
+      return
+    }
+    const query = new URLSearchParams({ scope })
+    if (scope === 'customer' && customerId) query.set('customerId', customerId)
+    try {
+      const payload = await apiRequest<{ items: SidebarAppEntry[] }>(`/api/apps/sidebar?${query}`)
+      if (sequence === sidebarSequence) sidebarApps.value = payload.items
+    } catch {
+      if (sequence === sidebarSequence) sidebarApps.value = []
+    }
   }
 
   function selectCustomer(customerId: string): void {
     if (customerId === '__all__') {
       customerScopeMode.value = 'all'
       localStorage.setItem(CUSTOMER_SCOPE_STORAGE_KEY, 'all')
+      void reloadSidebarApps()
       return
     }
     if (!customers.value.some((customer) => customer.id === customerId)) return
@@ -138,6 +168,7 @@ export const useSessionStore = defineStore('session', () => {
     currentCustomerId.value = customerId
     localStorage.setItem(CUSTOMER_STORAGE_KEY, customerId)
     localStorage.setItem(CUSTOMER_SCOPE_STORAGE_KEY, 'customer')
+    void reloadSidebarApps()
   }
 
   function applySession(payload: SessionPayload): void {
@@ -145,6 +176,7 @@ export const useSessionStore = defineStore('session', () => {
     customers.value = payload.customers
     setCsrfToken(payload.csrfToken)
     selectAvailableCustomer()
+    void reloadSidebarApps()
   }
 
   function selectAvailableCustomer(): void {
@@ -158,6 +190,7 @@ export const useSessionStore = defineStore('session', () => {
   function clearSession(): void {
     user.value = null
     customers.value = []
+    sidebarApps.value = []
     currentCustomerId.value = null
     customerScopeMode.value = 'customer'
     clearCsrfToken()
@@ -166,6 +199,7 @@ export const useSessionStore = defineStore('session', () => {
   return {
     user,
     customers,
+    sidebarApps,
     currentCustomerId,
     customerScopeMode,
     initialized,
@@ -175,6 +209,7 @@ export const useSessionStore = defineStore('session', () => {
     isAuthenticated,
     isAdmin,
     hasMenu,
+    hasApp,
     currentCustomer,
     selectedCustomerScopeValue,
     isAllCustomers,
@@ -186,6 +221,7 @@ export const useSessionStore = defineStore('session', () => {
     changePassword,
     reauthenticate,
     reloadCustomers,
+    reloadSidebarApps,
     selectCustomer,
     clearSession,
   }

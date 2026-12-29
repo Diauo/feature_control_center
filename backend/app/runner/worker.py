@@ -21,6 +21,7 @@ from app.application.settings import SettingsService
 from app.domain.time import Clock
 from app.infrastructure.database import Database
 from app.infrastructure.models import RunEventModel, RunnerHeartbeatModel, RunModel
+from app.runner.app_host import AppHostManager
 from app.runner.dependencies import DependencyPreparer
 from app.runner.events import PendingEvent, RunEventWriter, normalize_context, sanitize_message
 from app.runner.materializer import PreparedRun, RunMaterializer
@@ -71,12 +72,14 @@ class RunnerWorker:
         materializer: RunMaterializer,
         dependency_preparer: DependencyPreparer,
         runner_id: str = "primary",
+        app_host: AppHostManager | None = None,
     ) -> None:
         self.database = database
         self.settings = settings
         self.clock = clock
         self.materializer = materializer
         self.dependency_preparer = dependency_preparer
+        self.app_host = app_host
         self.log_retention = RunLogRetentionCleaner(database, settings, clock)
         self.system_log_retention = SystemLogRetentionCleaner(materializer.paths, settings, clock)
         self.report_writer = RunReportWriter(database)
@@ -154,6 +157,8 @@ class RunnerWorker:
                 interrupted_reports.append(run.request_id)
         for request_id in interrupted_reports:
             self.report_writer.seal(request_id, "INTERRUPTED", now)
+        if self.app_host is not None:
+            self.app_host.start()
         self._started = True
         self._last_heartbeat_monotonic = time.monotonic()
 
@@ -163,6 +168,8 @@ class RunnerWorker:
         runner_settings = self.settings.runner()
         self._heartbeat_if_due(runner_settings.heartbeat_seconds)
         self._cleanup_logs_if_due()
+        if self.app_host is not None:
+            self.app_host.reap_idle()
         self._maintain_dependency_job()
         self._finish_unstarted_stops()
         for request_id in list(self.processes):
@@ -197,9 +204,13 @@ class RunnerWorker:
 
     def shutdown(self) -> None:
         if not self._started:
+            if self.app_host is not None:
+                self.app_host.shutdown()
             self._dependency_executor.shutdown(wait=False, cancel_futures=True)
             return
         self._shutdown_requested = True
+        if self.app_host is not None:
+            self.app_host.shutdown()
         settings = self.settings.runner()
         deadline = time.monotonic() + settings.stop_grace_seconds + 2
         for running in self.processes.values():

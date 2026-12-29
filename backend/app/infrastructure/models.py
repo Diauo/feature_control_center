@@ -53,6 +53,12 @@ class UserModel(Base):
         foreign_keys="UserMenuGrantModel.user_id",
         lazy="selectin",
     )
+    app_grants: Mapped[list[UserFeatureAppGrantModel]] = relationship(
+        back_populates="user",
+        cascade="all, delete-orphan",
+        foreign_keys="UserFeatureAppGrantModel.user_id",
+        lazy="selectin",
+    )
 
 
 class CustomerModel(Base):
@@ -117,6 +123,31 @@ class UserMenuGrantModel(Base):
 
     user: Mapped[UserModel] = relationship(
         back_populates="menu_grants",
+        foreign_keys=[user_id],
+    )
+
+
+class UserFeatureAppGrantModel(Base):
+    __tablename__ = "user_feature_app_grant"
+    __table_args__ = (
+        Index("ix_user_feature_app_grant_definition", "feature_definition_id"),
+    )
+
+    user_id: Mapped[str] = mapped_column(
+        String(32),
+        ForeignKey("user.id", ondelete="CASCADE"),
+        primary_key=True,
+    )
+    feature_definition_id: Mapped[str] = mapped_column(
+        String(32),
+        ForeignKey("feature_definition.id", ondelete="CASCADE"),
+        primary_key=True,
+    )
+    created_by: Mapped[str | None] = mapped_column(String(32), ForeignKey("user.id", ondelete="SET NULL"))
+    created_at: Mapped[int] = mapped_column(Integer, nullable=False)
+
+    user: Mapped[UserModel] = relationship(
+        back_populates="app_grants",
         foreign_keys=[user_id],
     )
 
@@ -211,6 +242,7 @@ class FeatureDefinitionModel(Base):
     __tablename__ = "feature_definition"
 
     id: Mapped[str] = mapped_column(String(32), primary_key=True)
+    feature_key: Mapped[str | None] = mapped_column(String(64), unique=True, nullable=True)
     name: Mapped[str] = mapped_column(String(120), nullable=False)
     name_normalized: Mapped[str] = mapped_column(String(120), unique=True, nullable=False)
     created_at: Mapped[int] = mapped_column(Integer, nullable=False)
@@ -266,6 +298,8 @@ class FeatureVersionModel(Base):
     metadata_warnings_json: Mapped[str] = mapped_column(Text, nullable=False, default="[]")
     config_schema_json: Mapped[str] = mapped_column(Text, nullable=False)
     data_source_schema_json: Mapped[str | None] = mapped_column(Text)
+    app_schema_json: Mapped[str | None] = mapped_column(Text)
+    storage_schema_json: Mapped[str | None] = mapped_column(Text)
     package_filename: Mapped[str] = mapped_column(String(255), nullable=False)
     package_sha256: Mapped[bytes] = mapped_column(LargeBinary(32), nullable=False)
     package_size: Mapped[int] = mapped_column(Integer, nullable=False)

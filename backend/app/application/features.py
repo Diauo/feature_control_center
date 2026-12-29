@@ -2,11 +2,13 @@ from __future__ import annotations
 
 import hashlib
 import json
+import shutil
 import sys
 import unicodedata
 import uuid
+from collections.abc import Callable
 from dataclasses import dataclass
-from pathlib import PurePath
+from pathlib import Path, PurePath
 from typing import Any
 
 from sqlalchemy import delete, func, select
@@ -66,6 +68,11 @@ class FeatureService:
         clock: Clock,
         inspector: FeaturePackageInspector,
         cipher: ConfigCipher,
+        *,
+        app_storage_root: Path | None = None,
+        app_assets_root: Path | None = None,
+        on_feature_invalidated: Callable[[str], None] | None = None,
+        on_feature_storage_purge: Callable[[str], bool | None] | None = None,
     ) -> None:
         self.database = database
         self.settings = settings
@@ -73,6 +80,10 @@ class FeatureService:
         self.clock = clock
         self.inspector = inspector
         self.cipher = cipher
+        self.app_storage_root = app_storage_root
+        self.app_assets_root = app_assets_root
+        self.on_feature_invalidated = on_feature_invalidated
+        self.on_feature_storage_purge = on_feature_storage_purge
 
     def register_package(
         self,
@@ -81,6 +92,7 @@ class FeatureService:
         customer_id: str,
         filename: str,
         content: bytes,
+        activate_immediately: bool = False,
         request: RequestMetadata,
     ) -> dict[str, Any]:
         self._require_menu(actor, MenuKey.FEATURE_ADMIN)
@@ -112,15 +124,53 @@ class FeatureService:
                 )
             raise
         now = self.clock.now()
+        feature_key = package.metadata.key
         with self.database.session() as db:
             self._require_customer_access(db, actor, customer_id)
             normalized_name = unicodedata.normalize("NFKC", package.metadata.name).strip().casefold()
-            definition = db.scalar(
-                select(FeatureDefinitionModel).where(FeatureDefinitionModel.name_normalized == normalized_name)
-            )
+            definition = None
+            if feature_key:
+                definition = db.scalar(
+                    select(FeatureDefinitionModel).where(FeatureDefinitionModel.feature_key == feature_key)
+                )
+                if definition is not None:
+                    if definition.name_normalized != normalized_name:
+                        conflict = db.scalar(
+                            select(FeatureDefinitionModel.id).where(
+                                FeatureDefinitionModel.name_normalized == normalized_name,
+                                FeatureDefinitionModel.id != definition.id,
+                            )
+                        )
+                        if conflict is not None:
+                            raise ConflictError(
+                                "FEATURE_NAME_CONFLICT",
+                                f"名称「{package.metadata.name}」已被其他功能占用，请更换名称",
+                                status=409,
+                            )
+                        definition.name = package.metadata.name
+                        definition.name_normalized = normalized_name
+                else:
+                    by_name = db.scalar(
+                        select(FeatureDefinitionModel).where(FeatureDefinitionModel.name_normalized == normalized_name)
+                    )
+                    if by_name is not None:
+                        if by_name.feature_key is not None and by_name.feature_key != feature_key:
+                            raise ConflictError(
+                                "FEATURE_NAME_CONFLICT",
+                                f"名称「{package.metadata.name}」已绑定标识 {by_name.feature_key}，与新包 key={feature_key} 冲突",
+                                status=409,
+                            )
+                        by_name.feature_key = feature_key
+                        definition = by_name
+            else:
+                definition = db.scalar(
+                    select(FeatureDefinitionModel).where(FeatureDefinitionModel.name_normalized == normalized_name)
+                )
+
             if definition is None:
                 definition = FeatureDefinitionModel(
                     id=uuid.uuid4().hex,
+                    feature_key=feature_key,
                     name=package.metadata.name,
                     name_normalized=normalized_name,
                     created_at=now,
@@ -128,6 +178,7 @@ class FeatureService:
                 )
                 db.add(definition)
                 db.flush()
+            definition_id = definition.id
             duplicate = db.scalar(
                 select(FeatureVersionModel.id).where(
                     FeatureVersionModel.feature_definition_id == definition.id,
@@ -158,6 +209,7 @@ class FeatureService:
                     actor_user_id=actor.user_id,
                     now=now,
                 )
+                revived_feature_id = deleted_registration.id
                 add_audit(
                     db,
                     now=now,
@@ -170,7 +222,27 @@ class FeatureService:
                     target_id=duplicate_version.id,
                     details={"definitionId": definition.id, "version": duplicate_version.version_number, "customerId": customer_id, "restored": True},
                 )
-                return {"version": self.get_version(duplicate_version.id), "activatedForCustomer": True, "restored": True}
+                duplicate_version_id = duplicate_version.id
+                restored_duplicate = True
+            else:
+                restored_duplicate = False
+                revived_feature_id = None
+                duplicate_version_id = None
+        if restored_duplicate and duplicate_version_id is not None:
+            if revived_feature_id:
+                self._purge_app_storage(revived_feature_id)
+            return {
+                "version": self.get_version(duplicate_version_id),
+                "activatedForCustomer": True,
+                "restored": True,
+                "activationSkippedReason": None,
+                "activationNotice": None,
+            }
+
+        with self.database.session() as db:
+            self._require_customer_access(db, actor, customer_id)
+            definition = db.get(FeatureDefinitionModel, definition_id)
+            assert definition is not None
             version_number = (db.scalar(select(func.max(FeatureVersionModel.version_number)).where(
                 FeatureVersionModel.feature_definition_id == definition.id
             )) or 0) + 1
@@ -220,6 +292,8 @@ class FeatureService:
                 metadata_warnings_json=json.dumps(package.metadata.warnings, ensure_ascii=False),
                 config_schema_json=json.dumps(package.metadata.config_schema, ensure_ascii=False, separators=(",", ":")),
                 data_source_schema_json=json.dumps(package.metadata.data_source_schema, ensure_ascii=False, separators=(",", ":")) if package.metadata.data_source_schema else None,
+                app_schema_json=json.dumps(package.metadata.app_schema, ensure_ascii=False, separators=(",", ":")) if package.metadata.app_schema else None,
+                storage_schema_json=json.dumps(package.metadata.storage_schema, ensure_ascii=False, separators=(",", ":")) if package.metadata.storage_schema else None,
                 package_filename=package.package_filename,
                 package_sha256=package.package_sha256,
                 package_size=len(package.package_content),
@@ -260,6 +334,9 @@ class FeatureService:
                     now=now,
                 )
             activated = customer_feature is None or restored
+            activation_skipped_reason: str | None = None
+            activation_notice: str | None = None
+            invalidated_feature_id: str | None = None
             if customer_feature is None:
                 customer_feature = CustomerFeatureModel(
                     id=uuid.uuid4().hex,
@@ -285,6 +362,46 @@ class FeatureService:
                     )
                     customer_feature.current_data_source_revision_id = revision.id
                 customer_feature.status = self._derive_status(customer_feature, version, package.metadata.data_source_schema)
+            elif not restored and activate_immediately:
+                active_runs = db.scalar(
+                    select(func.count(RunModel.request_id)).where(
+                        RunModel.customer_feature_id == customer_feature.id,
+                        RunModel.status.in_(("QUEUED", "STARTING", "RUNNING", "STOPPING")),
+                    )
+                )
+                schema = package.metadata.data_source_schema
+                current_rev = (
+                    db.get(CustomerFeatureDataSourceRevisionModel, customer_feature.current_data_source_revision_id)
+                    if customer_feature.current_data_source_revision_id
+                    else None
+                )
+                incompatible = bool(
+                    current_rev
+                    and schema
+                    and schema.get("extensions")
+                    and PurePath(current_rev.filename).suffix.lower() not in schema["extensions"]
+                )
+                if version.status != "READY":
+                    activation_skipped_reason = "VERSION_PREPARING"
+                    activation_notice = "新版本正在后台准备依赖环境，待状态变为 READY 后请点击「用于当前客户」切换。"
+                elif active_runs:
+                    activation_skipped_reason = "FEATURE_RUN_ACTIVE"
+                    activation_notice = "当前客户该功能有任务正在排队或运行，已安全保留旧版本执行；待任务结束后请点击「用于当前客户」切换。"
+                elif incompatible:
+                    activation_skipped_reason = "DATA_SOURCE_INCOMPATIBLE"
+                    activation_notice = "新版本数据源格式与当前文件不兼容，暂未自动切换，请在确认后手动切换。"
+                else:
+                    self._apply_version_switch_in_tx(
+                        db,
+                        feature=customer_feature,
+                        version=version,
+                        use_default_data_source=False,
+                        actor=actor,
+                        now=now,
+                        request=request,
+                    )
+                    activated = True
+                    invalidated_feature_id = customer_feature.id
             add_audit(
                 db,
                 now=now,
@@ -295,10 +412,29 @@ class FeatureService:
                 session_id=actor.session_id,
                 target_type="feature_version",
                 target_id=version.id,
-                details={"definitionId": definition.id, "version": version_number, "customerId": customer_id, "activated": activated, "restored": restored},
+                details={
+                    "definitionId": definition.id,
+                    "version": version_number,
+                    "customerId": customer_id,
+                    "activated": activated,
+                    "restored": restored,
+                    "activateImmediately": activate_immediately,
+                    "activationSkippedReason": activation_skipped_reason,
+                },
             )
             version_id = version.id
-        return {"version": self.get_version(version_id), "activatedForCustomer": activated, "restored": restored}
+            revived_id = customer_feature.id if restored and customer_feature is not None else None
+        if revived_id:
+            self._purge_app_storage(revived_id)
+        if invalidated_feature_id:
+            self._notify_invalidated(invalidated_feature_id)
+        return {
+            "version": self.get_version(version_id),
+            "activatedForCustomer": activated,
+            "restored": restored,
+            "activationSkippedReason": activation_skipped_reason,
+            "activationNotice": activation_notice,
+        }
 
     def retry_prepare(self, *, actor: AuthContext, version_id: str, request: RequestMetadata) -> dict[str, Any]:
         self._require_menu(actor, MenuKey.FEATURE_ADMIN)
@@ -326,27 +462,181 @@ class FeatureService:
             add_audit(db, now=self.clock.now(), request=request, action="admin.feature_version.prepare.retry", outcome="success", actor_user_id=actor.user_id, session_id=actor.session_id, target_type="feature_version", target_id=version.id)
         return self.get_version(version_id)
 
-    def list_definitions(self, *, page: int = 1, page_size: int = 20) -> tuple[list[dict[str, Any]], int]:
+    @staticmethod
+    def _version_group(version: FeatureVersionModel | None) -> str:
+        if version is None:
+            return ""
+        if version.app_schema_json:
+            app_schema = json.loads(version.app_schema_json)
+            grp = str(app_schema.get("group") or "").strip()
+            if grp:
+                return grp
+        meta = json.loads(version.metadata_json or "{}")
+        return str(meta.get("group") or "").strip()
+
+    def list_definitions(
+        self,
+        *,
+        page: int = 1,
+        page_size: int = 20,
+        search: str = "",
+        kind: str = "",
+        group: str = "",
+        customer_id: str | None = None,
+        membership: str = "",
+        actor: AuthContext | None = None,
+    ) -> tuple[list[dict[str, Any]], int, list[str], int | None, int | None]:
+        if kind and kind not in {"app", "job_only"}:
+            raise ConflictError("INVALID_FEATURE_KIND", "功能形态筛选值无效")
+        if membership and membership not in {"installed", "available"}:
+            raise ConflictError("INVALID_FEATURE_MEMBERSHIP", "功能归属筛选值无效")
+        needle = search.strip().casefold()
+        group_filter = group.strip()
         with self.database.session() as db:
-            total = int(db.scalar(select(func.count(FeatureDefinitionModel.id))) or 0)
+            installed_def_ids: set[str] | None = None
+            if customer_id:
+                if actor is not None:
+                    self._require_customer_access(db, actor, customer_id)
+                installed_def_ids = set(
+                    db.scalars(
+                        select(CustomerFeatureModel.feature_definition_id).where(
+                            CustomerFeatureModel.customer_id == customer_id,
+                            CustomerFeatureModel.is_deleted.is_(False),
+                        )
+                    ).all()
+                )
             definitions = db.scalars(
-                select(FeatureDefinitionModel)
-                .order_by(FeatureDefinitionModel.name)
-                .offset((page - 1) * page_size)
-                .limit(page_size)
+                select(FeatureDefinitionModel).order_by(FeatureDefinitionModel.name)
             ).all()
-            result = []
+            all_entries: list[dict[str, Any]] = []
+            groups_set: set[str] = set()
+            installed_count = 0 if installed_def_ids is not None else None
+            available_count = 0 if installed_def_ids is not None else None
             for definition in definitions:
-                versions = db.scalars(select(FeatureVersionModel).where(
-                    FeatureVersionModel.feature_definition_id == definition.id
-                ).order_by(FeatureVersionModel.version_number.desc())).all()
-                result.append({
-                    "id": definition.id,
-                    "name": definition.name,
-                    "createdAt": definition.created_at,
-                    "versions": [self._version_dict(db, version) for version in versions],
-                })
-            return result, total
+                versions = db.scalars(
+                    select(FeatureVersionModel)
+                    .where(FeatureVersionModel.feature_definition_id == definition.id)
+                    .order_by(FeatureVersionModel.version_number.desc())
+                ).all()
+                latest = versions[0] if versions else None
+                latest_group = self._version_group(latest)
+                has_app = any(bool(v.app_schema_json) for v in versions)
+                if latest_group:
+                    groups_set.add(latest_group)
+                if needle:
+                    haystack = " ".join(
+                        [
+                            definition.name,
+                            definition.feature_key or "",
+                            latest_group,
+                            latest.description if latest else "",
+                        ]
+                    ).casefold()
+                    if needle not in haystack:
+                        continue
+                if kind == "app" and not has_app:
+                    continue
+                if kind == "job_only" and has_app:
+                    continue
+                if group_filter == "__ungrouped__":
+                    if latest_group:
+                        continue
+                elif group_filter and latest_group != group_filter:
+                    continue
+                if installed_def_ids is not None:
+                    is_inst = definition.id in installed_def_ids
+                    if is_inst:
+                        installed_count = (installed_count or 0) + 1
+                    else:
+                        available_count = (available_count or 0) + 1
+                    if membership == "installed" and not is_inst:
+                        continue
+                    if membership == "available" and is_inst:
+                        continue
+                active_customer_count = int(
+                    db.scalar(
+                        select(func.count(CustomerFeatureModel.id)).where(
+                            CustomerFeatureModel.feature_definition_id == definition.id,
+                            CustomerFeatureModel.is_deleted.is_(False),
+                        )
+                    )
+                    or 0
+                )
+                version_ids = [v.id for v in versions]
+                total_run_count = (
+                    int(
+                        db.scalar(
+                            select(func.count(RunModel.request_id)).where(
+                                RunModel.feature_version_id.in_(version_ids)
+                            )
+                        )
+                        or 0
+                    )
+                    if version_ids
+                    else 0
+                )
+                can_delete_def = active_customer_count == 0 and total_run_count == 0
+                delete_def_reason = None
+                if active_customer_count > 0:
+                    delete_def_reason = f"仍有 {active_customer_count} 个客户正在使用该功能，请先从相关客户移除"
+                elif total_run_count > 0:
+                    delete_def_reason = f"留有 {total_run_count} 条历史运行记录，为保障审计留痕不可彻底删除"
+                latest_ready = next((v.id for v in versions if v.status == "READY"), None)
+                all_entries.append(
+                    {
+                        "id": definition.id,
+                        "key": definition.feature_key,
+                        "name": definition.name,
+                        "group": latest_group,
+                        "hasApp": has_app,
+                        "activeCustomerCount": active_customer_count,
+                        "totalRunCount": total_run_count,
+                        "canDeleteDefinition": can_delete_def,
+                        "deleteDefinitionBlockedReason": delete_def_reason,
+                        "latestReadyVersionId": latest_ready,
+                        "createdAt": definition.created_at,
+                        "versions": [self._version_dict(db, version) for version in versions],
+                    }
+                )
+            total = len(all_entries)
+            start = max(0, (page - 1) * page_size)
+            paged = all_entries[start : start + page_size]
+            return paged, total, sorted(groups_set), installed_count, available_count
+
+    def list_app_definitions(self) -> list[dict[str, Any]]:
+        """List all feature definitions that declare a mini-app UI."""
+        with self.database.session() as db:
+            definitions = db.scalars(
+                select(FeatureDefinitionModel).order_by(FeatureDefinitionModel.name)
+            ).all()
+            items: list[dict[str, Any]] = []
+            for definition in definitions:
+                version = db.scalar(
+                    select(FeatureVersionModel)
+                    .where(
+                        FeatureVersionModel.feature_definition_id == definition.id,
+                        FeatureVersionModel.app_schema_json.is_not(None),
+                    )
+                    .order_by(FeatureVersionModel.version_number.desc())
+                    .limit(1)
+                )
+                if version is None or not version.app_schema_json:
+                    continue
+                app_schema = json.loads(version.app_schema_json)
+                items.append(
+                    {
+                        "definitionId": definition.id,
+                        "key": definition.feature_key,
+                        "name": definition.name,
+                        "title": str(app_schema.get("title") or definition.name),
+                        "description": str(app_schema.get("description") or version.description),
+                        "group": self._version_group(version),
+                        "icon": str(app_schema.get("icon") or "layout-grid"),
+                        "order": int(app_schema.get("order", 100)),
+                    }
+                )
+            items.sort(key=lambda item: (item["order"], item["title"]))
+            return items
 
     def get_version(self, version_id: str) -> dict[str, Any]:
         with self.database.session() as db:
@@ -373,15 +663,25 @@ class FeatureService:
         page_size: int,
         search: str = "",
         status: str = "",
-    ) -> tuple[list[dict[str, Any]], int]:
+        kind: str = "",
+        group: str = "",
+    ) -> tuple[list[dict[str, Any]], int, list[str]]:
         if status and status not in {"PREPARING", "ACTIVE", "WAITING_DATA_SOURCE", "DEPENDENCY_FAILED", "DISABLED"}:
             raise ConflictError("INVALID_FEATURE_STATUS", "功能状态筛选值无效")
+        if kind and kind not in {"app", "job", "job_only"}:
+            raise ConflictError("INVALID_FEATURE_KIND", "功能形态筛选值无效")
+        needle = search.strip().casefold()
+        group_filter = group.strip()
         with self.database.session() as db:
-            statement = select(CustomerFeatureModel, CustomerModel.name).join(
-                CustomerModel, CustomerModel.id == CustomerFeatureModel.customer_id
-            ).where(
-                CustomerModel.is_active.is_(True),
-                CustomerFeatureModel.is_deleted.is_(False),
+            statement = (
+                select(CustomerFeatureModel, CustomerModel.name, FeatureVersionModel, FeatureDefinitionModel.feature_key)
+                .join(CustomerModel, CustomerModel.id == CustomerFeatureModel.customer_id)
+                .join(FeatureVersionModel, FeatureVersionModel.id == CustomerFeatureModel.feature_version_id)
+                .join(FeatureDefinitionModel, FeatureDefinitionModel.id == CustomerFeatureModel.feature_definition_id)
+                .where(
+                    CustomerModel.is_active.is_(True),
+                    CustomerFeatureModel.is_deleted.is_(False),
+                )
             )
             if customer_id:
                 self._require_customer_access(db, actor, customer_id)
@@ -391,20 +691,46 @@ class FeatureService:
                     UserCustomerModel,
                     UserCustomerModel.customer_id == CustomerFeatureModel.customer_id,
                 ).where(UserCustomerModel.user_id == actor.user_id)
-            if search.strip():
-                token = f"%{search.strip()[:120]}%"
-                statement = statement.where(
-                    CustomerFeatureModel.display_name.ilike(token) | CustomerModel.name.ilike(token)
-                )
             if status:
                 statement = statement.where(CustomerFeatureModel.status == status)
-            total = int(db.scalar(select(func.count()).select_from(statement.subquery())) or 0)
+            if kind == "app":
+                statement = statement.where(FeatureVersionModel.app_schema_json.is_not(None))
+            elif kind == "job":
+                statement = statement.where(FeatureVersionModel.entrypoint != "")
+            elif kind == "job_only":
+                statement = statement.where(FeatureVersionModel.app_schema_json.is_(None))
+
             rows = db.execute(
                 statement.order_by(CustomerModel.name, CustomerFeatureModel.display_name)
-                .offset((page - 1) * page_size)
-                .limit(page_size)
             ).all()
-            return [self._customer_feature_dict(db, feature, customer_name=name) for feature, name in rows], total
+
+            groups_set: set[str] = set()
+            filtered: list[tuple[CustomerFeatureModel, str]] = []
+            for feature, cust_name, version, fkey in rows:
+                grp = self._version_group(version)
+                if grp:
+                    groups_set.add(grp)
+                if needle:
+                    haystack = " ".join(
+                        [feature.display_name, feature.description, cust_name, fkey or "", grp]
+                    ).casefold()
+                    if needle not in haystack:
+                        continue
+                if group_filter == "__ungrouped__":
+                    if grp:
+                        continue
+                elif group_filter and grp != group_filter:
+                    continue
+                filtered.append((feature, cust_name))
+
+            total = len(filtered)
+            start = max(0, (page - 1) * page_size)
+            paged = filtered[start : start + page_size]
+            return (
+                [self._customer_feature_dict(db, feature, customer_name=name) for feature, name in paged],
+                total,
+                sorted(groups_set),
+            )
 
     def copy_to_customers(
         self,
@@ -507,6 +833,8 @@ class FeatureService:
         if target_customer_id == source_customer_id:
             raise ConflictError("COPY_SOURCE_CUSTOMER", "不能把功能复制回来源客户")
         now = self.clock.now()
+        revived_feature_id: str | None = None
+        result: dict[str, Any]
         with self.database.session() as db:
             target = db.get(CustomerModel, target_customer_id)
             if target is None or not target.is_active:
@@ -548,13 +876,14 @@ class FeatureService:
                     target_id=existing.id,
                     details={"sourceCustomerId": source_customer_id, "targetCustomerId": target_customer_id, "restored": True},
                 )
-                return {
+                revived_feature_id = existing.id
+                result = {
                     "customerId": target_customer_id,
                     "status": "COPIED",
                     "customerFeatureId": existing.id,
                     "message": "已恢复该客户此前删除的功能（历史记录保留）",
                 }
-            if existing is not None:
+            elif existing is not None:
                 add_audit(
                     db,
                     now=now,
@@ -573,70 +902,73 @@ class FeatureService:
                     "customerFeatureId": existing.id,
                     "message": "目标客户已经注册这个功能",
                 }
-
-            copied = CustomerFeatureModel(
-                id=uuid.uuid4().hex,
-                customer_id=target_customer_id,
-                feature_definition_id=definition_id,
-                feature_version_id=version.id,
-                display_name=version.name,
-                description=version.description,
-                is_enabled=True,
-                status="ACTIVE",
-                max_runtime_seconds=None,
-                current_data_source_revision_id=None,
-                created_at=now,
-                updated_at=now,
-                created_by=actor.user_id,
-            )
-            db.add(copied)
-            db.flush()
-            schema = self._config_schema(version)
-            self._initialize_config_defaults(db, copied.id, schema, actor.user_id, now)
-            default = db.scalar(
-                select(FeatureVersionDefaultDataSourceModel)
-                .options(undefer(FeatureVersionDefaultDataSourceModel.content))
-                .where(FeatureVersionDefaultDataSourceModel.feature_version_id == version.id)
-            )
-            if default is not None:
-                revision = self._create_data_source_revision(
+            else:
+                copied = CustomerFeatureModel(
+                    id=uuid.uuid4().hex,
+                    customer_id=target_customer_id,
+                    feature_definition_id=definition_id,
+                    feature_version_id=version.id,
+                    display_name=version.name,
+                    description=version.description,
+                    is_enabled=True,
+                    status="ACTIVE",
+                    max_runtime_seconds=None,
+                    current_data_source_revision_id=None,
+                    created_at=now,
+                    updated_at=now,
+                    created_by=actor.user_id,
+                )
+                db.add(copied)
+                db.flush()
+                schema = self._config_schema(version)
+                self._initialize_config_defaults(db, copied.id, schema, actor.user_id, now)
+                default = db.scalar(
+                    select(FeatureVersionDefaultDataSourceModel)
+                    .options(undefer(FeatureVersionDefaultDataSourceModel.content))
+                    .where(FeatureVersionDefaultDataSourceModel.feature_version_id == version.id)
+                )
+                if default is not None:
+                    revision = self._create_data_source_revision(
+                        db,
+                        copied.id,
+                        1,
+                        "DEFAULT",
+                        version.id,
+                        default.filename,
+                        default.content,
+                        actor.user_id,
+                        now,
+                    )
+                    db.flush()
+                    copied.current_data_source_revision_id = revision.id
+                copied.status = self._derive_status(copied, version, self._data_schema(version))
+                add_audit(
                     db,
-                    copied.id,
-                    1,
-                    "DEFAULT",
-                    version.id,
-                    default.filename,
-                    default.content,
-                    actor.user_id,
-                    now,
+                    now=now,
+                    request=request,
+                    action="admin.customer_feature.copy",
+                    outcome="success",
+                    actor_user_id=actor.user_id,
+                    session_id=actor.session_id,
+                    target_type="customer_feature",
+                    target_id=copied.id,
+                    details={
+                        "sourceCustomerId": source_customer_id,
+                        "targetCustomerId": target_customer_id,
+                        "versionId": version.id,
+                        "initializedDefaultDataSource": default is not None,
+                    },
                 )
                 db.flush()
-                copied.current_data_source_revision_id = revision.id
-            copied.status = self._derive_status(copied, version, self._data_schema(version))
-            add_audit(
-                db,
-                now=now,
-                request=request,
-                action="admin.customer_feature.copy",
-                outcome="success",
-                actor_user_id=actor.user_id,
-                session_id=actor.session_id,
-                target_type="customer_feature",
-                target_id=copied.id,
-                details={
-                    "sourceCustomerId": source_customer_id,
-                    "targetCustomerId": target_customer_id,
-                    "versionId": version.id,
-                    "initializedDefaultDataSource": default is not None,
-                },
-            )
-            db.flush()
-            return {
-                "customerId": target_customer_id,
-                "status": "COPIED",
-                "customerFeatureId": copied.id,
-                "message": "复制完成",
-            }
+                result = {
+                    "customerId": target_customer_id,
+                    "status": "COPIED",
+                    "customerFeatureId": copied.id,
+                    "message": "复制完成",
+                }
+        if revived_feature_id:
+            self._purge_app_storage(revived_feature_id)
+        return result
 
     def delete_customer_feature(
         self,
@@ -659,6 +991,9 @@ class FeatureService:
             )
             if active:
                 raise ConflictError("FEATURE_RUN_ACTIVE", "该功能有正在处理的任务，请先停止或等待完成", status=409)
+            feature_id = feature.id
+            feature_customer_id = feature.customer_id
+            feature_definition_id = feature.feature_definition_id
             config_count = db.execute(
                 delete(FeatureConfigValueModel).where(FeatureConfigValueModel.customer_feature_id == feature.id)
             ).rowcount
@@ -688,6 +1023,12 @@ class FeatureService:
             feature.deleted_by = actor.user_id
             feature.is_enabled = False
             feature.updated_at = now
+
+        # Commit soft-delete first so concurrent readers cannot respawn a warm worker while storage is purged.
+        storage_cleared = self._purge_app_storage(feature_id)
+        if not storage_cleared:
+            self._notify_invalidated(feature_id)
+        with self.database.session() as db:
             add_audit(
                 db,
                 now=now,
@@ -697,24 +1038,377 @@ class FeatureService:
                 actor_user_id=actor.user_id,
                 session_id=actor.session_id,
                 target_type="customer_feature",
-                target_id=feature.id,
+                target_id=feature_id,
                 details={
-                    "customerId": feature.customer_id,
-                    "definitionId": feature.feature_definition_id,
+                    "customerId": feature_customer_id,
+                    "definitionId": feature_definition_id,
                     "configCount": config_count,
                     "scheduleCount": schedule_count,
                     "revisionPurged": revision_purged,
                     "revisionBlanked": revision_blanked,
+                    "storageCleared": storage_cleared,
                 },
             )
-            return {
-                "deleted": True,
-                "customerFeatureId": feature.id,
-                "configCount": config_count,
-                "scheduleCount": schedule_count,
-                "revisionPurged": revision_purged,
-                "revisionBlanked": revision_blanked,
-            }
+        return {
+            "deleted": True,
+            "customerFeatureId": feature_id,
+            "configCount": config_count,
+            "scheduleCount": schedule_count,
+            "revisionPurged": revision_purged,
+            "revisionBlanked": revision_blanked,
+            "storageCleared": storage_cleared,
+        }
+
+    def delete_version(
+        self,
+        *,
+        actor: AuthContext,
+        version_id: str,
+        request: RequestMetadata,
+    ) -> dict[str, Any]:
+        """删除单个未在使用的历史代码版本（保留功能定义与其他版本）。"""
+        self._require_menu(actor, MenuKey.FEATURE_ADMIN)
+        self.auth.require_recent_auth(actor, max_age_seconds=120)
+        now = self.clock.now()
+        definition_removed = False
+        with self.database.session() as db:
+            version = db.get(FeatureVersionModel, version_id)
+            if version is None:
+                raise ConflictError("FEATURE_VERSION_NOT_FOUND", "功能版本不存在", status=404)
+            definition_id = version.feature_definition_id
+            version_number = version.version_number
+            version_name = version.name
+
+            active_customers = int(
+                db.scalar(
+                    select(func.count(CustomerFeatureModel.id)).where(
+                        CustomerFeatureModel.feature_version_id == version.id,
+                        CustomerFeatureModel.is_deleted.is_(False),
+                    )
+                )
+                or 0
+            )
+            if active_customers > 0:
+                raise ConflictError(
+                    "VERSION_IN_USE",
+                    f"代码版本 {version_number} 正在被 {active_customers} 个客户使用，请先切换客户版本后再删除",
+                    status=409,
+                )
+
+            active_runs = int(
+                db.scalar(
+                    select(func.count(RunModel.request_id)).where(
+                        RunModel.feature_version_id == version.id,
+                        RunModel.status.in_(("QUEUED", "STARTING", "RUNNING", "STOPPING")),
+                    )
+                )
+                or 0
+            )
+            if active_runs > 0:
+                raise ConflictError("VERSION_RUN_ACTIVE", "该版本有正在排队或运行的任务，暂时不能删除", status=409)
+
+            total_runs = int(
+                db.scalar(
+                    select(func.count(RunModel.request_id)).where(
+                        RunModel.feature_version_id == version.id,
+                    )
+                )
+                or 0
+            )
+            if total_runs > 0:
+                raise ConflictError(
+                    "VERSION_HAS_RUN_HISTORY",
+                    f"代码版本 {version_number} 留有 {total_runs} 条历史运行记录，为保障审计追溯完整性不可删除",
+                    status=409,
+                )
+
+            other_version = db.scalar(
+                select(FeatureVersionModel)
+                .where(
+                    FeatureVersionModel.feature_definition_id == definition_id,
+                    FeatureVersionModel.id != version.id,
+                )
+                .order_by(FeatureVersionModel.version_number.desc())
+                .limit(1)
+            )
+
+            soft_deleted_refs = db.scalars(
+                select(CustomerFeatureModel).where(
+                    CustomerFeatureModel.feature_version_id == version.id,
+                    CustomerFeatureModel.is_deleted.is_(True),
+                )
+            ).all()
+            if other_version is not None:
+                for ref in soft_deleted_refs:
+                    ref.feature_version_id = other_version.id
+                db.flush()
+                db.delete(version)
+            else:
+                # This is the last version of the definition; ensure no active customers/runs remain.
+                remaining_active = int(
+                    db.scalar(
+                        select(func.count(CustomerFeatureModel.id)).where(
+                            CustomerFeatureModel.feature_definition_id == definition_id,
+                            CustomerFeatureModel.is_deleted.is_(False),
+                        )
+                    )
+                    or 0
+                )
+                if remaining_active > 0:
+                    raise ConflictError("VERSION_IN_USE", "该功能仍有客户正在使用，无法删除最后一个版本", status=409)
+                for ref in soft_deleted_refs:
+                    ref_runs = int(
+                        db.scalar(
+                            select(func.count(RunModel.request_id)).where(RunModel.customer_feature_id == ref.id)
+                        )
+                        or 0
+                    )
+                    if ref_runs > 0:
+                        raise ConflictError(
+                            "VERSION_HAS_RUN_HISTORY",
+                            "该版本为唯一版本且关联历史运行记录，不可删除",
+                            status=409,
+                        )
+                    db.delete(ref)
+                db.flush()
+                db.delete(version)
+                db.flush()
+                definition = db.get(FeatureDefinitionModel, definition_id)
+                if definition is not None:
+                    db.delete(definition)
+                    definition_removed = True
+
+            add_audit(
+                db,
+                now=now,
+                request=request,
+                action="admin.feature_version.delete",
+                outcome="success",
+                actor_user_id=actor.user_id,
+                session_id=actor.session_id,
+                target_type="feature_version",
+                target_id=version_id,
+                target_name=f"{version_name} v{version_number}",
+                details={
+                    "definitionId": definition_id,
+                    "versionNumber": version_number,
+                    "definitionRemoved": definition_removed,
+                },
+            )
+
+        self._purge_version_assets(version_id)
+        return {
+            "deleted": True,
+            "versionId": version_id,
+            "versionNumber": version_number,
+            "definitionRemoved": definition_removed,
+        }
+
+    def delete_definition(
+        self,
+        *,
+        actor: AuthContext,
+        definition_id: str,
+        request: RequestMetadata,
+    ) -> dict[str, Any]:
+        """彻底清理已无任何客户使用且无历史运行记录的废弃功能定义及全部版本。"""
+        self._require_menu(actor, MenuKey.FEATURE_ADMIN)
+        self.auth.require_recent_auth(actor, max_age_seconds=120)
+        now = self.clock.now()
+        purged_version_ids: list[str] = []
+        with self.database.session() as db:
+            definition = db.get(FeatureDefinitionModel, definition_id)
+            if definition is None:
+                raise ConflictError("FEATURE_DEFINITION_NOT_FOUND", "功能定义不存在", status=404)
+            definition_name = definition.name
+            active_customers = int(
+                db.scalar(
+                    select(func.count(CustomerFeatureModel.id)).where(
+                        CustomerFeatureModel.feature_definition_id == definition.id,
+                        CustomerFeatureModel.is_deleted.is_(False),
+                    )
+                )
+                or 0
+            )
+            if active_customers > 0:
+                raise ConflictError(
+                    "DEFINITION_IN_USE",
+                    f"仍有 {active_customers} 个客户正在使用「{definition_name}」，请先从相关客户移除后再彻底清理",
+                    status=409,
+                )
+            versions = db.scalars(
+                select(FeatureVersionModel).where(FeatureVersionModel.feature_definition_id == definition.id)
+            ).all()
+            purged_version_ids = [v.id for v in versions]
+            if purged_version_ids:
+                run_count = int(
+                    db.scalar(
+                        select(func.count(RunModel.request_id)).where(
+                            RunModel.feature_version_id.in_(purged_version_ids)
+                        )
+                    )
+                    or 0
+                )
+                if run_count > 0:
+                    raise ConflictError(
+                        "DEFINITION_HAS_RUN_HISTORY",
+                        f"「{definition_name}」留有 {run_count} 条历史运行记录，为保障审计追溯不可彻底删除",
+                        status=409,
+                    )
+            soft_deleted_features = db.scalars(
+                select(CustomerFeatureModel).where(
+                    CustomerFeatureModel.feature_definition_id == definition.id
+                )
+            ).all()
+            for cf in soft_deleted_features:
+                db.delete(cf)
+            db.flush()
+            db.delete(definition)
+            add_audit(
+                db,
+                now=now,
+                request=request,
+                action="admin.feature_definition.delete",
+                outcome="success",
+                actor_user_id=actor.user_id,
+                session_id=actor.session_id,
+                target_type="feature_definition",
+                target_id=definition_id,
+                target_name=definition_name,
+                details={"purgedVersionCount": len(purged_version_ids)},
+            )
+
+        for vid in purged_version_ids:
+            self._purge_version_assets(vid)
+        return {
+            "deleted": True,
+            "definitionId": definition_id,
+            "purgedVersionCount": len(purged_version_ids),
+        }
+
+    def install_for_customer(
+        self,
+        *,
+        actor: AuthContext,
+        definition_id: str,
+        customer_id: str,
+        version_id: str | None = None,
+        request: RequestMetadata,
+    ) -> dict[str, Any]:
+        """从平台已登记的功能版本库，为当前客户一键开通或恢复此前移除的功能。"""
+        self._require_menu(actor, MenuKey.FEATURE_ADMIN)
+        self.auth.require_recent_auth(actor)
+        now = self.clock.now()
+        revived_feature_id: str | None = None
+        restored = False
+        with self.database.session() as db:
+            customer = self._require_customer_access(db, actor, customer_id)
+            definition = db.get(FeatureDefinitionModel, definition_id)
+            if definition is None:
+                raise ConflictError("FEATURE_DEFINITION_NOT_FOUND", "功能定义不存在", status=404)
+            if version_id:
+                version = db.get(FeatureVersionModel, version_id)
+                if version is None or version.feature_definition_id != definition.id:
+                    raise ConflictError("VERSION_DEFINITION_MISMATCH", "所选版本不属于这个功能", status=409)
+            else:
+                version = db.scalar(
+                    select(FeatureVersionModel)
+                    .where(
+                        FeatureVersionModel.feature_definition_id == definition.id,
+                        FeatureVersionModel.status == "READY",
+                    )
+                    .order_by(FeatureVersionModel.version_number.desc())
+                    .limit(1)
+                )
+            if version is None or version.status != "READY":
+                raise ConflictError("VERSION_NOT_READY", "该功能暂无已就绪（READY）的代码版本可开通", status=409)
+
+            existing = db.scalar(
+                select(CustomerFeatureModel).where(
+                    CustomerFeatureModel.customer_id == customer.id,
+                    CustomerFeatureModel.feature_definition_id == definition.id,
+                )
+            )
+            default = db.scalar(
+                select(FeatureVersionDefaultDataSourceModel)
+                .options(undefer(FeatureVersionDefaultDataSourceModel.content))
+                .where(FeatureVersionDefaultDataSourceModel.feature_version_id == version.id)
+            )
+            if existing is not None and not existing.is_deleted:
+                raise ConflictError("FEATURE_ALREADY_INSTALLED", "当前客户已经开通此功能", status=409)
+            if existing is not None and existing.is_deleted:
+                self._revive_customer_feature(
+                    db,
+                    existing,
+                    version=version,
+                    config_schema=self._config_schema(version),
+                    data_schema=self._data_schema(version),
+                    default_source=default,
+                    actor_user_id=actor.user_id,
+                    now=now,
+                )
+                feature = existing
+                restored = True
+                revived_feature_id = existing.id
+            else:
+                feature = CustomerFeatureModel(
+                    id=uuid.uuid4().hex,
+                    customer_id=customer.id,
+                    feature_definition_id=definition.id,
+                    feature_version_id=version.id,
+                    display_name=version.name,
+                    description=version.description,
+                    is_enabled=True,
+                    status="ACTIVE",
+                    max_runtime_seconds=None,
+                    current_data_source_revision_id=None,
+                    created_at=now,
+                    updated_at=now,
+                    created_by=actor.user_id,
+                )
+                db.add(feature)
+                db.flush()
+                self._initialize_config_defaults(db, feature.id, self._config_schema(version), actor.user_id, now)
+                if default is not None:
+                    revision = self._create_data_source_revision(
+                        db,
+                        feature.id,
+                        1,
+                        "DEFAULT",
+                        version.id,
+                        default.filename,
+                        default.content,
+                        actor.user_id,
+                        now,
+                    )
+                    db.flush()
+                    feature.current_data_source_revision_id = revision.id
+                feature.status = self._derive_status(feature, version, self._data_schema(version))
+
+            add_audit(
+                db,
+                now=now,
+                request=request,
+                action="admin.customer_feature.install",
+                outcome="success",
+                actor_user_id=actor.user_id,
+                session_id=actor.session_id,
+                target_type="customer_feature",
+                target_id=feature.id,
+                target_name=feature.display_name,
+                details={
+                    "customerId": customer.id,
+                    "definitionId": definition.id,
+                    "versionId": version.id,
+                    "versionNumber": version.version_number,
+                    "restored": restored,
+                },
+            )
+            result = self._customer_feature_dict(db, feature, customer_name=customer.name)
+
+        if revived_feature_id:
+            self._purge_app_storage(revived_feature_id)
+        return {"feature": result, "restored": restored}
 
     def _revive_customer_feature(
         self,
@@ -792,7 +1486,9 @@ class FeatureService:
             feature.updated_at = self.clock.now()
             feature.status = self._derive_status(feature, version, self._data_schema(version))
             add_audit(db, now=self.clock.now(), request=request, action="admin.customer_feature.policy.update", outcome="success", actor_user_id=actor.user_id, session_id=actor.session_id, target_type="customer_feature", target_id=feature.id, details={"enabled": feature.is_enabled, "maxRuntimeSeconds": feature.max_runtime_seconds})
-            return self._customer_feature_dict(db, feature)
+            result = self._customer_feature_dict(db, feature)
+        self._notify_invalidated(customer_feature_id)
+        return result
 
     def activate_version(self, *, actor: AuthContext, customer_feature_id: str, version_id: str, use_default_data_source: bool, request: RequestMetadata) -> dict[str, Any]:
         self._require_menu(actor, MenuKey.FEATURE_ADMIN)
@@ -805,53 +1501,91 @@ class FeatureService:
                 raise ConflictError("VERSION_DEFINITION_MISMATCH", "所选版本不属于这个功能", status=409)
             if version.status != "READY":
                 raise ConflictError("VERSION_NOT_READY", "依赖尚未准备完成，不能启用这个版本", status=409)
-            schema = self._data_schema(version)
-            current = db.get(CustomerFeatureDataSourceRevisionModel, feature.current_data_source_revision_id) if feature.current_data_source_revision_id else None
-            incompatible = bool(current and schema and schema.get("extensions") and PurePath(current.filename).suffix.lower() not in schema["extensions"])
-            if incompatible and not use_default_data_source:
-                raise ConflictError(
-                    "DATA_SOURCE_INCOMPATIBLE",
-                    "当前数据源格式与新版本不兼容；请明确选择使用新版本默认文件后再切换",
-                    status=409,
-                )
-            if use_default_data_source:
-                default = db.scalar(select(FeatureVersionDefaultDataSourceModel).options(undefer(FeatureVersionDefaultDataSourceModel.content)).where(
-                    FeatureVersionDefaultDataSourceModel.feature_version_id == version.id
-                ))
-                if default is None:
-                    raise ConflictError("DEFAULT_DATA_SOURCE_MISSING", "新版本没有可用于重置的默认数据源", status=409)
-                next_number = (db.scalar(select(func.max(CustomerFeatureDataSourceRevisionModel.revision_number)).where(
-                    CustomerFeatureDataSourceRevisionModel.customer_feature_id == feature.id
-                )) or 0) + 1
-                revision = self._create_data_source_revision(db, feature.id, next_number, "DEFAULT", version.id, default.filename, default.content, actor.user_id, now)
-                feature.current_data_source_revision_id = revision.id
-            old_schema = self._config_schema(db.get(FeatureVersionModel, feature.feature_version_id))
-            new_schema = self._config_schema(version)
-            existing_rows = list(db.scalars(select(FeatureConfigValueModel).where(
-                FeatureConfigValueModel.customer_feature_id == feature.id
-            )))
-            existing_keys: set[str] = set()
-            for row in existing_rows:
-                spec = new_schema.get(row.config_key)
-                compatible = spec is not None and old_schema.get(row.config_key, {}).get("type") == spec.get("type")
-                if compatible and spec["type"] != "secret":
-                    try:
-                        validate_config_value(row.config_key, spec, json.loads(row.value_json) if row.value_json is not None else None)
-                    except (ValidationError, ValueError, TypeError):
-                        compatible = False
-                if compatible:
-                    existing_keys.add(row.config_key)
-                else:
-                    db.delete(row)
-            self._initialize_config_defaults(db, feature.id, {key: value for key, value in new_schema.items() if key not in existing_keys}, actor.user_id, now)
-            feature.feature_version_id = version.id
-            feature.display_name = version.name
-            feature.description = version.description
-            feature.updated_at = now
-            feature.status = self._derive_status(feature, version, schema)
-            db.flush()
-            add_audit(db, now=now, request=request, action="admin.customer_feature.version.activate", outcome="success", actor_user_id=actor.user_id, session_id=actor.session_id, target_type="customer_feature", target_id=feature.id, details={"versionId": version.id, "resetDataSource": use_default_data_source or incompatible, "removedConfigKeys": sorted(set(old_schema) - set(new_schema))})
-            return self._customer_feature_dict(db, feature)
+            self._apply_version_switch_in_tx(
+                db,
+                feature=feature,
+                version=version,
+                use_default_data_source=use_default_data_source,
+                actor=actor,
+                now=now,
+                request=request,
+            )
+            result = self._customer_feature_dict(db, feature)
+        self._notify_invalidated(customer_feature_id)
+        return result
+
+    def _apply_version_switch_in_tx(
+        self,
+        db: Any,
+        *,
+        feature: CustomerFeatureModel,
+        version: FeatureVersionModel,
+        use_default_data_source: bool,
+        actor: AuthContext,
+        now: int,
+        request: RequestMetadata,
+    ) -> None:
+        schema = self._data_schema(version)
+        current = db.get(CustomerFeatureDataSourceRevisionModel, feature.current_data_source_revision_id) if feature.current_data_source_revision_id else None
+        incompatible = bool(current and schema and schema.get("extensions") and PurePath(current.filename).suffix.lower() not in schema["extensions"])
+        if incompatible and not use_default_data_source:
+            raise ConflictError(
+                "DATA_SOURCE_INCOMPATIBLE",
+                "当前数据源格式与新版本不兼容；请明确选择使用新版本默认文件后再切换",
+                status=409,
+            )
+        if use_default_data_source:
+            default = db.scalar(select(FeatureVersionDefaultDataSourceModel).options(undefer(FeatureVersionDefaultDataSourceModel.content)).where(
+                FeatureVersionDefaultDataSourceModel.feature_version_id == version.id
+            ))
+            if default is None:
+                raise ConflictError("DEFAULT_DATA_SOURCE_MISSING", "新版本没有可用于重置的默认数据源", status=409)
+            next_number = (db.scalar(select(func.max(CustomerFeatureDataSourceRevisionModel.revision_number)).where(
+                CustomerFeatureDataSourceRevisionModel.customer_feature_id == feature.id
+            )) or 0) + 1
+            revision = self._create_data_source_revision(db, feature.id, next_number, "DEFAULT", version.id, default.filename, default.content, actor.user_id, now)
+            feature.current_data_source_revision_id = revision.id
+        old_schema = self._config_schema(db.get(FeatureVersionModel, feature.feature_version_id))
+        new_schema = self._config_schema(version)
+        existing_rows = list(db.scalars(select(FeatureConfigValueModel).where(
+            FeatureConfigValueModel.customer_feature_id == feature.id
+        )))
+        existing_keys: set[str] = set()
+        for row in existing_rows:
+            spec = new_schema.get(row.config_key)
+            compatible = spec is not None and old_schema.get(row.config_key, {}).get("type") == spec.get("type")
+            if compatible and spec["type"] != "secret":
+                try:
+                    validate_config_value(row.config_key, spec, json.loads(row.value_json) if row.value_json is not None else None)
+                except (ValidationError, ValueError, TypeError):
+                    compatible = False
+            if compatible:
+                existing_keys.add(row.config_key)
+            else:
+                db.delete(row)
+        self._initialize_config_defaults(db, feature.id, {key: value for key, value in new_schema.items() if key not in existing_keys}, actor.user_id, now)
+        feature.feature_version_id = version.id
+        feature.display_name = version.name
+        feature.description = version.description
+        feature.updated_at = now
+        feature.status = self._derive_status(feature, version, schema)
+        db.flush()
+        add_audit(
+            db,
+            now=now,
+            request=request,
+            action="admin.customer_feature.version.activate",
+            outcome="success",
+            actor_user_id=actor.user_id,
+            session_id=actor.session_id,
+            target_type="customer_feature",
+            target_id=feature.id,
+            details={
+                "versionId": version.id,
+                "resetDataSource": use_default_data_source or incompatible,
+                "removedConfigKeys": sorted(set(old_schema) - set(new_schema)),
+            },
+        )
 
     def get_config(
         self,
@@ -944,7 +1678,9 @@ class FeatureService:
             ))}
             if not self._config_complete(schema, stored):
                 raise ConflictError("CONFIG_REQUIRED", "仍有必填配置未设置")
+            feature.updated_at = now
             add_audit(db, now=now, request=request, action="admin.customer_feature.config.update", outcome="success", actor_user_id=actor.user_id, session_id=actor.session_id, target_type="customer_feature", target_id=feature.id, details={"changedKeys": sorted(values), "clearedKeys": sorted(clear_secrets)})
+        self._notify_invalidated(customer_feature_id)
         return self.get_config(actor, customer_feature_id)
 
     def data_source_metadata(self, actor: AuthContext, customer_feature_id: str) -> dict[str, Any]:
@@ -976,7 +1712,9 @@ class FeatureService:
             feature.updated_at = now
             feature.status = self._derive_status(feature, version, schema)
             add_audit(db, now=now, request=request, action="customer_feature.data_source.replace", outcome="success", actor_user_id=actor.user_id, session_id=actor.session_id, target_type="customer_feature", target_id=feature.id, details={"revision": next_number, "filename": safe_name, "sha256": revision.sha256.hex()})
-            return {"schema": schema, "current": self._revision_dict(revision)}
+            result = {"schema": schema, "current": self._revision_dict(revision)}
+        self._notify_invalidated(customer_feature_id)
+        return result
 
     def download_data_source(
         self, actor: AuthContext, customer_feature_id: str, request: RequestMetadata | None = None
@@ -1148,10 +1886,52 @@ class FeatureService:
         if not actor.has_menu(*menu_keys):
             raise AuthorizationError("MENU_PERMISSION_REQUIRED", "当前账号没有访问该菜单的权限", status=403)
 
+    @staticmethod
+    def _app_schema(version: FeatureVersionModel | None) -> dict[str, Any] | None:
+        return json.loads(version.app_schema_json) if version and version.app_schema_json else None
+
+    @staticmethod
+    def _storage_schema(version: FeatureVersionModel | None) -> dict[str, Any] | None:
+        return json.loads(version.storage_schema_json) if version and version.storage_schema_json else None
+
+    def _notify_invalidated(self, customer_feature_id: str) -> None:
+        if self.on_feature_invalidated is not None:
+            try:
+                self.on_feature_invalidated(customer_feature_id)
+            except Exception:
+                pass
+
+    def _purge_app_storage(self, customer_feature_id: str) -> bool:
+        if self.on_feature_storage_purge is not None:
+            try:
+                remote_result = self.on_feature_storage_purge(customer_feature_id)
+                if remote_result is not None:
+                    return remote_result
+            except Exception:
+                pass
+        if self.app_storage_root is None:
+            return False
+        root = self.app_storage_root.resolve()
+        target = (root / customer_feature_id).resolve()
+        if target.parent != root or target.is_symlink() or not target.exists():
+            return False
+        shutil.rmtree(target, ignore_errors=True)
+        return not target.exists()
+
+    def _purge_version_assets(self, version_id: str) -> None:
+        if self.app_assets_root is None:
+            return
+        root = self.app_assets_root.resolve()
+        target = (root / version_id).resolve()
+        if target.parent != root or target.is_symlink() or not target.exists():
+            return
+        shutil.rmtree(target, ignore_errors=True)
+
     def _customer_feature_dict(
         self, db: Any, feature: CustomerFeatureModel, *, customer_name: str | None = None
     ) -> dict[str, Any]:
         version = db.get(FeatureVersionModel, feature.feature_version_id)
+        definition = db.get(FeatureDefinitionModel, feature.feature_definition_id)
         if customer_name is None:
             customer = db.get(CustomerModel, feature.customer_id)
             customer_name = customer.name if customer else ""
@@ -1159,17 +1939,25 @@ class FeatureService:
         config_values = {row.config_key: row for row in db.scalars(select(FeatureConfigValueModel).where(
             FeatureConfigValueModel.customer_feature_id == feature.id
         ))}
+        app_schema = self._app_schema(version)
+        storage_schema = self._storage_schema(version)
         return {
             "id": feature.id,
             "customerId": feature.customer_id,
             "customerName": customer_name,
             "definitionId": feature.feature_definition_id,
+            "key": definition.feature_key if definition else None,
             "versionId": feature.feature_version_id,
             "versionNumber": version.version_number if version else None,
             "name": feature.display_name,
             "description": feature.description,
+            "group": self._version_group(version),
             "isEnabled": feature.is_enabled,
             "status": feature.status,
+            "hasJob": bool(version and version.entrypoint),
+            "hasApp": app_schema is not None,
+            "appSchema": app_schema,
+            "storageSchema": storage_schema,
             "maxRuntimeSeconds": feature.max_runtime_seconds,
             "configurationComplete": self._config_complete(self._config_schema(version), config_values),
             "dataSourceSchema": self._data_schema(version),
@@ -1180,13 +1968,41 @@ class FeatureService:
     def _version_dict(self, db: Any, version: FeatureVersionModel) -> dict[str, Any]:
         default = db.get(FeatureVersionDefaultDataSourceModel, version.id)
         environment = db.get(RuntimeEnvironmentModel, version.runtime_environment_id) if version.runtime_environment_id else None
+        app_schema = self._app_schema(version)
+        storage_schema = self._storage_schema(version)
+        active_customer_count = int(
+            db.scalar(
+                select(func.count(CustomerFeatureModel.id)).where(
+                    CustomerFeatureModel.feature_version_id == version.id,
+                    CustomerFeatureModel.is_deleted.is_(False),
+                )
+            )
+            or 0
+        )
+        run_count = int(
+            db.scalar(
+                select(func.count(RunModel.request_id)).where(
+                    RunModel.feature_version_id == version.id,
+                )
+            )
+            or 0
+        )
+        can_delete = active_customer_count == 0 and run_count == 0
+        delete_reason = None
+        if active_customer_count > 0:
+            delete_reason = f"当前有 {active_customer_count} 个客户正在使用该版本"
+        elif run_count > 0:
+            delete_reason = f"留有 {run_count} 条历史运行记录，不可直接删除"
         return {
             "id": version.id,
             "definitionId": version.feature_definition_id,
             "versionNumber": version.version_number,
             "name": version.name,
             "description": version.description,
+            "group": self._version_group(version),
             "entrypoint": version.entrypoint,
+            "hasJob": bool(version.entrypoint),
+            "hasApp": app_schema is not None,
             "status": version.status,
             "prepareError": version.prepare_error,
             "packageFilename": version.package_filename,
@@ -1198,8 +2014,14 @@ class FeatureService:
             "configSchema": json.loads(version.config_schema_json),
             "dataSourceSchema": self._data_schema(version),
             "reportSchema": json.loads(version.metadata_json).get("report"),
+            "appSchema": app_schema,
+            "storageSchema": storage_schema,
             "defaultDataSource": {"filename": default.filename, "size": default.size, "sha256": default.sha256.hex()} if default else None,
             "environment": {"id": environment.id, "status": environment.status, "requestFingerprint": environment.request_fingerprint, "resolvedFingerprint": environment.resolved_fingerprint, "failure": environment.failure_summary} if environment else None,
+            "activeCustomerCount": active_customer_count,
+            "runCount": run_count,
+            "canDelete": can_delete,
+            "deleteBlockedReason": delete_reason,
             "createdAt": version.created_at,
         }
 

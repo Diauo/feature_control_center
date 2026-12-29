@@ -1,5 +1,7 @@
 <script setup lang="ts">
-import { computed, onMounted, ref } from 'vue'
+import { Eye, EyeOff } from 'lucide'
+import { MorphIcon } from 'morphicons/vue'
+import { computed, onMounted, ref, watch } from 'vue'
 import { useRouter } from 'vue-router'
 
 import { ApiError } from '@/lib/api'
@@ -24,10 +26,24 @@ const timezones = ref<string[]>([])
 const serverTimezone = ref('UTC')
 const busy = ref(false)
 const errorMessage = ref('')
+const showPassword = ref(false)
+const showConfirmPassword = ref(false)
+const passwordInputRef = ref<HTMLInputElement | null>(null)
+const confirmInputRef = ref<HTMLInputElement | null>(null)
+const passwordTooShort = computed(
+  () => form.value.password.length > 0 && form.value.password.length < 12,
+)
 const passwordMismatch = computed(
   () => form.value.confirmPassword.length > 0 && form.value.password !== form.value.confirmPassword,
 )
 const timezoneOptions = computed(() => timezones.value.map((value) => ({ value, label: value, description: value === serverTimezone.value ? '服务器检测' : undefined })))
+
+watch(
+  () => [form.value.bootstrapCode, form.value.password, form.value.confirmPassword],
+  () => {
+    if (errorMessage.value) errorMessage.value = ''
+  },
+)
 
 onMounted(async () => {
   try {
@@ -40,7 +56,17 @@ onMounted(async () => {
 })
 
 async function submit(): Promise<void> {
-  if (busy.value || passwordMismatch.value) return
+  if (busy.value) return
+  if (form.value.password.length < 12) {
+    errorMessage.value = '管理员密码至少需要 12 个字符'
+    passwordInputRef.value?.focus()
+    return
+  }
+  if (form.value.password !== form.value.confirmPassword) {
+    errorMessage.value = '两次输入的密码不一致，可点击输入框右侧眼睛图标核对后重试'
+    confirmInputRef.value?.focus()
+    return
+  }
   busy.value = true
   errorMessage.value = ''
   try {
@@ -85,11 +111,11 @@ async function submit(): Promise<void> {
           <span>首个客户</span>
           <input v-model.trim="form.customerName" required maxlength="120" placeholder="例如：A客户" />
         </label>
-        <label class="field field--wide">
+        <div class="field field--wide">
           <span>系统时区</span>
           <SearchCombobox v-model="form.systemTimezone" :options="timezoneOptions" search-placeholder="搜索 IANA 时区…" />
           <small>默认使用浏览器时区；服务器检测为 {{ serverTimezone || '未可靠检测' }}。</small>
-        </label>
+        </div>
         <label class="field">
           <span>管理员用户名</span>
           <input v-model.trim="form.adminUsername" autocomplete="username" required minlength="3" maxlength="64" />
@@ -100,17 +126,43 @@ async function submit(): Promise<void> {
         </label>
         <label class="field">
           <span>管理员密码</span>
-          <input v-model="form.password" type="password" autocomplete="new-password" required minlength="12" />
-          <small>至少 12 个字符，可以使用密码短语。</small>
+          <span class="password-input">
+            <input
+              ref="passwordInputRef"
+              v-model="form.password"
+              :class="{ 'input-invalid': passwordTooShort }"
+              :type="showPassword ? 'text' : 'password'"
+              autocomplete="new-password"
+              required
+              minlength="12"
+            />
+            <button type="button" :aria-label="showPassword ? '隐藏密码' : '显示密码'" :aria-pressed="showPassword" @click="showPassword = !showPassword">
+              <MorphIcon :icon="showPassword ? EyeOff : Eye" :size="18" reduced-motion="user" aria-hidden="true" />
+            </button>
+          </span>
+          <small v-if="passwordTooShort" class="field-error">密码至少需要 12 个字符（当前 {{ form.password.length }} / 12）</small>
+          <small v-else>至少 12 个字符，可以使用密码短语。</small>
         </label>
         <label class="field">
           <span>再次输入密码</span>
-          <input v-model="form.confirmPassword" type="password" autocomplete="new-password" required />
-          <small v-if="passwordMismatch" class="field-error">两次输入的密码不一致</small>
+          <span class="password-input">
+            <input
+              ref="confirmInputRef"
+              v-model="form.confirmPassword"
+              :class="{ 'input-invalid': passwordMismatch }"
+              :type="showConfirmPassword ? 'text' : 'password'"
+              autocomplete="new-password"
+              required
+            />
+            <button type="button" :aria-label="showConfirmPassword ? '隐藏确认密码' : '显示确认密码'" :aria-pressed="showConfirmPassword" @click="showConfirmPassword = !showConfirmPassword">
+              <MorphIcon :icon="showConfirmPassword ? EyeOff : Eye" :size="18" reduced-motion="user" aria-hidden="true" />
+            </button>
+          </span>
+          <small v-if="passwordMismatch" class="field-error">两次输入的密码不一致，可点右侧眼睛核对</small>
         </label>
         <p v-if="errorMessage" class="form-error field--wide" role="alert">{{ errorMessage }}</p>
         <div class="form-actions field--wide">
-          <button class="primary-button" type="submit" :disabled="busy || passwordMismatch">
+          <button class="primary-button" type="submit" :disabled="busy">
             {{ busy ? '正在初始化…' : '创建系统' }}
           </button>
         </div>

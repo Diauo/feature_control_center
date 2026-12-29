@@ -27,7 +27,16 @@ from app.domain.identity import (
 )
 from app.domain.time import Clock
 from app.infrastructure.database import Database
-from app.infrastructure.models import AuditLogModel, CustomerModel, SessionModel, UserCustomerModel, UserMenuGrantModel, UserModel
+from app.infrastructure.models import (
+    AuditLogModel,
+    CustomerModel,
+    FeatureDefinitionModel,
+    SessionModel,
+    UserCustomerModel,
+    UserFeatureAppGrantModel,
+    UserMenuGrantModel,
+    UserModel,
+)
 from app.security.crypto import generate_temporary_password
 from app.security.passwords import PasswordService
 
@@ -74,7 +83,11 @@ class IdentityService:
             total = int(db.scalar(count_statement) or 0)
             users = db.scalars(
                 statement
-                .options(selectinload(UserModel.customer_links), selectinload(UserModel.menu_grants))
+                .options(
+                    selectinload(UserModel.customer_links),
+                    selectinload(UserModel.menu_grants),
+                    selectinload(UserModel.app_grants),
+                )
                 .order_by(UserModel.created_at)
                 .offset((page - 1) * page_size)
                 .limit(page_size)
@@ -89,6 +102,7 @@ class IdentityService:
         display_name: str,
         role: str,
         menu_keys: list[str] | None = None,
+        app_definition_ids: list[str] | None = None,
         customer_ids: list[str],
         request: RequestMetadata,
     ) -> CreatedUser:
@@ -100,14 +114,17 @@ class IdentityService:
         clean_role = parse_role(role)
         if clean_role is UserRole.OPERATOR:
             effective_menus = clean_menu_keys(menu_keys) if menu_keys is not None else list(DEFAULT_OPERATOR_MENUS)
+            unique_app_ids = list(dict.fromkeys(app_definition_ids or []))
         else:
             effective_menus = []
+            unique_app_ids = []
         unique_customer_ids = list(dict.fromkeys(customer_ids))
         temp_password = generate_temporary_password()
         now = self.clock.now()
         try:
             with self.database.session() as db:
                 customers = self._require_customers(db, unique_customer_ids)
+                app_definitions = self._require_feature_definitions(db, unique_app_ids)
                 user = UserModel(
                     id=uuid.uuid4().hex,
                     username=clean_username,
@@ -138,6 +155,14 @@ class IdentityService:
                             created_at=now,
                         )
                     )
+                for definition in app_definitions:
+                    user.app_grants.append(
+                        UserFeatureAppGrantModel(
+                            feature_definition_id=definition.id,
+                            created_by=actor.user_id,
+                            created_at=now,
+                        )
+                    )
                 db.add(user)
                 db.flush()
                 add_audit(
@@ -150,7 +175,12 @@ class IdentityService:
                     session_id=actor.session_id,
                     target_type="user",
                     target_id=user.id,
-                    details={"role": clean_role.value, "customerCount": len(customers), "menus": effective_menus},
+                    details={
+                        "role": clean_role.value,
+                        "customerCount": len(customers),
+                        "menus": effective_menus,
+                        "appDefinitionIds": [definition.id for definition in app_definitions],
+                    },
                 )
                 return CreatedUser(user=self._user_dict(user), temporary_password=temp_password)
         except IntegrityError as exc:
@@ -166,6 +196,7 @@ class IdentityService:
         is_active: bool | None,
         customer_ids: list[str] | None,
         menu_keys: list[str] | None = None,
+        app_definition_ids: list[str] | None = None,
         request: RequestMetadata,
     ) -> dict[str, Any]:
         self._ensure_menu(actor, MenuKey.USERS)
@@ -199,6 +230,11 @@ class IdentityService:
             customers = None
             if customer_ids is not None:
                 customers = self._require_customers(db, list(dict.fromkeys(customer_ids)))
+            app_definitions = None
+            if new_role == UserRole.OPERATOR and app_definition_ids is not None:
+                app_definitions = self._require_feature_definitions(db, list(dict.fromkeys(app_definition_ids)))
+            elif new_role == UserRole.ADMIN:
+                app_definitions = []
             security_changed = new_role != user.role or new_active != user.is_active
             if display_name is not None:
                 user.display_name = clean_display_name(display_name)
@@ -213,6 +249,9 @@ class IdentityService:
                 db.flush()
             if effective_menus is not None:
                 self._replace_menu_grants(user, effective_menus, actor.user_id, now)
+                db.flush()
+            if app_definitions is not None:
+                self._replace_app_grants(user, app_definitions, actor.user_id, now)
                 db.flush()
             add_audit(
                 db,
@@ -229,6 +268,7 @@ class IdentityService:
                     "isActive": user.is_active,
                     "customerCount": len(user.customer_links),
                     "menus": ordered_menu_keys(grant.menu_key for grant in user.menu_grants),
+                    "appDefinitionIds": sorted(grant.feature_definition_id for grant in user.app_grants),
                 },
             )
             return self._user_dict(user)
@@ -594,12 +634,49 @@ class IdentityService:
                 )
 
     @staticmethod
+    def _require_feature_definitions(db: Any, definition_ids: list[str]) -> list[FeatureDefinitionModel]:
+        if not definition_ids:
+            return []
+        definitions = list(
+            db.scalars(
+                select(FeatureDefinitionModel).where(FeatureDefinitionModel.id.in_(definition_ids))
+            )
+        )
+        if len(definitions) != len(definition_ids):
+            raise ConflictError("APP_DEFINITION_NOT_FOUND", "选择的应用模块不存在", status=409)
+        return definitions
+
+    @staticmethod
+    def _replace_app_grants(
+        user: UserModel,
+        definitions: list[FeatureDefinitionModel],
+        actor_user_id: str,
+        now: int,
+    ) -> None:
+        desired = {definition.id for definition in definitions}
+        existing = {grant.feature_definition_id for grant in user.app_grants}
+        for grant in list(user.app_grants):
+            if grant.feature_definition_id not in desired:
+                user.app_grants.remove(grant)
+        for definition in definitions:
+            if definition.id not in existing:
+                user.app_grants.append(
+                    UserFeatureAppGrantModel(
+                        feature_definition_id=definition.id,
+                        created_by=actor_user_id,
+                        created_at=now,
+                    )
+                )
+
+    @staticmethod
     def _user_dict(user: UserModel) -> dict[str, Any]:
         customer_ids = sorted(link.customer_id for link in user.customer_links)
         if user.role == UserRole.ADMIN:
             menu_keys = list(ALL_MENU_KEYS)
+            app_definition_ids: list[str] = []
         else:
             menu_keys = ordered_menu_keys(grant.menu_key for grant in user.menu_grants)
+            app_definition_ids = sorted(grant.feature_definition_id for grant in user.app_grants)
         return {
             "id": user.id,
             "username": user.username,
@@ -609,6 +686,7 @@ class IdentityService:
             "mustChangePassword": user.must_change_password,
             "customerIds": customer_ids,
             "menuKeys": menu_keys,
+            "appDefinitionIds": app_definition_ids,
             "createdAt": user.created_at,
             "lastLoginAt": user.last_login_at,
         }

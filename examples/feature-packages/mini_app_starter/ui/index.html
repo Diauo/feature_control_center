@@ -1,0 +1,52 @@
+<!doctype html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>示例业务应用</title>
+    <link rel="stylesheet" href="./styles.css" />
+  </head>
+  <body>
+    <main class="shell">
+      <header class="hero">
+        <div>
+          <h1 id="app-title">示例业务应用</h1>
+          <p id="app-meta">正在读取客户上下文…</p>
+        </div>
+        <button id="print-btn" type="button" class="btn">打印页面</button>
+      </header>
+
+      <section class="panel">
+        <form id="search-form" class="row">
+          <input id="search-input" type="search" placeholder="按编号或名称检索…" />
+          <button type="submit" class="btn btn--primary">查询</button>
+        </form>
+        <table>
+          <thead>
+            <tr>
+              <th>编号</th>
+              <th>名称</th>
+              <th>来源</th>
+              <th>更新人</th>
+            </tr>
+          </thead>
+          <tbody id="items-body">
+            <tr><td colspan="4" class="muted">加载中…</td></tr>
+          </tbody>
+        </table>
+      </section>
+
+      <section class="panel no-print">
+        <h2>快速新增记录</h2>
+        <form id="create-form" class="row">
+          <input id="code-input" type="text" placeholder="编号，例如 SKU-100" required />
+          <input id="title-input" type="text" placeholder="商品名称" required />
+          <button type="submit" class="btn btn--primary">保存</button>
+        </form>
+      </section>
+    </main>
+
+    <script src="/app-assets/_fcc_bridge.js"></script>
+    <script src="./app.js"></script>
+  </body>
+</html>

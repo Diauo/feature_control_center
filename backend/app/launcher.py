@@ -17,6 +17,9 @@ from pathlib import Path
 from app.infrastructure.paths import AppPaths
 from app.infrastructure.runtime_permissions import (
     ensure_log_files_readable,
+    prepare_app_assets_root,
+    prepare_app_host_root,
+    prepare_app_storage_root,
     prepare_root_directory,
     prepare_runs_root,
     repair_runtime_cache,
@@ -89,6 +92,10 @@ def _prepare_permissions(paths: AppPaths, web_uid: int, web_gid: int) -> None:
         prepare_root_directory(path, mode)
     repair_runtime_cache(paths.runtime_cache, script_gid)
     prepare_runs_root(paths.temp_dir / "runs", script_gid)
+    prepare_runs_root(paths.temp_dir / "app-workers", script_gid)
+    prepare_app_storage_root(paths.app_storage_dir, script_gid)
+    prepare_app_assets_root(paths.app_assets_dir, web_uid, web_gid)
+    prepare_app_host_root(paths.app_host_dir, web_gid)
     paths.system_logs.mkdir(exist_ok=True)
     os.chown(paths.system_logs, web_uid, web_gid)
     os.chmod(paths.system_logs, 0o2770)

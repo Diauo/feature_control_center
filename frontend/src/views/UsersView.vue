@@ -7,7 +7,7 @@ import PaginationBar from '@/components/PaginationBar.vue'
 import { ApiError, apiRequest } from '@/lib/api'
 import { notify } from '@/lib/notify'
 import { useSessionStore } from '@/stores/session'
-import type { Customer, MenuKey, Paginated, Pagination, UserRole, UserSummary } from '@/types'
+import type { AppDefinitionOption, Customer, MenuKey, Paginated, Pagination, UserRole, UserSummary } from '@/types'
 
 interface UserForm {
   username: string
@@ -16,11 +16,13 @@ interface UserForm {
   isActive: boolean
   customerIds: string[]
   menuKeys: MenuKey[]
+  appDefinitionIds: string[]
 }
 
 const session = useSessionStore()
 const users = ref<UserSummary[]>([])
 const customers = ref<Customer[]>([])
+const appDefinitions = ref<AppDefinitionOption[]>([])
 const loading = ref(true)
 const busy = ref(false)
 const errorMessage = ref('')
@@ -61,6 +63,7 @@ const emptyForm = (): UserForm => ({
   isActive: true,
   customerIds: [],
   menuKeys: ['workspace', 'runs'],
+  appDefinitionIds: [],
 })
 const form = ref<UserForm>(emptyForm())
 const editingUser = computed(() => users.value.find((user) => user.id === editingId.value) ?? null)
@@ -88,14 +91,16 @@ async function load(): Promise<void> {
   loading.value = true
   errorMessage.value = ''
   try {
-    const [userResult, customerResult] = await Promise.all([
+    const [userResult, customerResult, appResult] = await Promise.all([
       apiRequest<Paginated<UserSummary>>(`/api/admin/users?role=${role}&page=${pagination.value.page}&pageSize=${pagination.value.pageSize}`),
       apiRequest<{ items: Customer[] }>('/api/customers'),
+      apiRequest<{ items: AppDefinitionOption[] }>('/api/admin/app-definitions'),
     ])
     if (sequence !== requestSequence) return
     users.value = userResult.items
     pagination.value = userResult.pagination
     customers.value = customerResult.items
+    appDefinitions.value = appResult.items
   } catch (error) {
     if (sequence !== requestSequence) return
     errorMessage.value = readableError(error, '用户数据加载失败')
@@ -125,6 +130,7 @@ function openEdit(user: UserSummary): void {
     isActive: user.isActive ?? true,
     customerIds: [...(user.customerIds ?? [])],
     menuKeys: [...(user.menuKeys ?? [])],
+    appDefinitionIds: [...(user.appDefinitionIds ?? [])],
   }
   editOpen.value = true
 }
@@ -141,6 +147,7 @@ async function createUser(): Promise<void> {
           role: form.value.role,
           customerIds: form.value.role === 'operator' ? form.value.customerIds : [],
           menuKeys: form.value.role === 'operator' ? form.value.menuKeys : [],
+          appDefinitionIds: form.value.role === 'operator' ? form.value.appDefinitionIds : [],
         }),
       })
       temporaryPassword.value = result.temporaryPassword
@@ -169,6 +176,7 @@ async function saveUser(): Promise<void> {
           isActive: form.value.isActive,
           customerIds: form.value.role === 'operator' ? form.value.customerIds : [],
           menuKeys: form.value.role === 'operator' ? form.value.menuKeys : [],
+          appDefinitionIds: form.value.role === 'operator' ? form.value.appDefinitionIds : [],
         }),
       })
       replaceUser(result.user)
@@ -323,6 +331,13 @@ function menuNames(user: UserSummary): string {
   return keys.map((key) => menuLabels.get(key) ?? key).join('、') || '未授权'
 }
 
+function appNames(user: UserSummary): string {
+  const ids = new Set(user.appDefinitionIds ?? [])
+  if (ids.size === 0) return '无'
+  const labels = appDefinitions.value.filter((item) => ids.has(item.definitionId)).map((item) => item.title)
+  return labels.join('、') || `${ids.size} 个应用`
+}
+
 function formatTime(value?: number | null): string {
   return value ? new Intl.DateTimeFormat('zh-CN', { dateStyle: 'medium', timeStyle: 'short' }).format(value * 1000) : '从未登录'
 }
@@ -351,12 +366,13 @@ function readableError(error: unknown, fallback: string): string {
       <div v-else-if="visibleUsers.length === 0" class="empty-table">{{ activeRole === 'admin' ? '尚无其他系统管理员。' : '尚未创建业务用户。' }}</div>
       <div v-else class="table-scroll">
         <table>
-          <thead><tr><th>用户</th><th v-if="activeRole === 'operator'">客户范围</th><th v-if="activeRole === 'operator'">菜单权限</th><th>最近登录</th><th>状态</th><th class="align-right">操作</th></tr></thead>
+          <thead><tr><th>用户</th><th v-if="activeRole === 'operator'">客户范围</th><th v-if="activeRole === 'operator'">菜单权限</th><th v-if="activeRole === 'operator'">应用权限</th><th>最近登录</th><th>状态</th><th class="align-right">操作</th></tr></thead>
           <tbody>
             <tr v-for="user in visibleUsers" :key="user.id">
               <td><div class="identity-cell"><span class="mini-avatar">{{ user.displayName.slice(0, 1) }}</span><span><strong>{{ user.displayName }}</strong><small>@{{ user.username }}</small></span></div></td>
               <td v-if="activeRole === 'operator'" class="muted-cell">{{ customerNames(user) }}</td>
               <td v-if="activeRole === 'operator'" class="muted-cell">{{ menuNames(user) }}</td>
+              <td v-if="activeRole === 'operator'" class="muted-cell">{{ appNames(user) }}</td>
               <td class="muted-cell">{{ formatTime(user.lastLoginAt) }}</td>
               <td><span class="status-pill" :class="user.isActive === false ? 'status-pill--off' : 'status-pill--on'">{{ user.isActive === false ? '已停用' : '正常' }}</span></td>
               <td><div class="row-actions"><button class="text-button" type="button" @click="openEdit(user)">编辑</button><button v-if="user.id !== session.user?.id" class="text-button" type="button" :disabled="busy" @click="resetPassword(user)">重置密码</button><button v-if="user.id !== session.user?.id" class="text-button" type="button" :disabled="busy" @click="revokeSessions(user)">退出会话</button><button v-if="user.role === 'operator' && user.id !== session.user?.id" class="text-button text-button--danger" type="button" :disabled="busy" @click="openDeleteUser(user)">删除</button></div></td>
@@ -374,6 +390,7 @@ function readableError(error: unknown, fallback: string): string {
         <label class="field"><span>显示名称</span><input v-model.trim="form.displayName" maxlength="64" required /></label>
         <div class="field"><span>账号类型</span><div class="readonly-field">{{ form.role === 'admin' ? '系统管理员' : '业务操作员' }}</div></div>
         <div v-if="form.role === 'operator'" class="field field--wide"><span>菜单权限</span><div class="check-grid"><label v-for="item in menuCatalog" :key="item.key" class="check-item"><input v-model="form.menuKeys" type="checkbox" :value="item.key" /><span>{{ item.label }}</span></label><small>「系统设置」仅管理员可用，业务员至少勾选一项。</small></div></div>
+        <div v-if="form.role === 'operator'" class="field field--wide"><span>应用权限</span><div class="check-grid"><label v-for="appItem in appDefinitions" :key="appItem.definitionId" class="check-item"><input v-model="form.appDefinitionIds" type="checkbox" :value="appItem.definitionId" /><span>{{ appItem.title }}</span></label><small v-if="appDefinitions.length === 0">当前尚未登记带页面能力的微应用模块。</small><small v-else>业务员默认不自动获得新上传应用的访问权，请按需勾选。</small></div></div>
         <div v-if="form.role === 'operator'" class="field field--wide"><span>可管理客户</span><div class="check-grid"><label v-for="customer in customers.filter((item) => item.isActive)" :key="customer.id" class="check-item"><input v-model="form.customerIds" type="checkbox" :value="customer.id" /><span>{{ customer.name }}</span></label><small v-if="customers.filter((item) => item.isActive).length === 0">请先创建客户。</small></div></div><p v-if="errorMessage" class="form-error field--wide" role="alert">{{ errorMessage }}</p>
       </form>
       <template #footer><button class="secondary-button" type="button" @click="createOpen = false">取消</button><button class="primary-button" type="submit" form="create-user-form" :disabled="busy || (form.role === 'operator' && form.menuKeys.length === 0)">{{ busy ? '正在创建…' : '创建用户' }}</button></template>
@@ -386,6 +403,7 @@ function readableError(error: unknown, fallback: string): string {
         <div class="field"><span>账号类型</span><div class="readonly-field">{{ form.role === 'admin' ? '系统管理员' : '业务操作员' }}</div></div>
         <label class="field toggle-field"><span><strong>允许登录</strong><small>停用后该用户的现有会话会立即失效。</small></span><input v-model="form.isActive" class="switch" type="checkbox" :disabled="editingId === session.user?.id" /></label>
         <div v-if="form.role === 'operator'" class="field field--wide"><span>菜单权限</span><div class="check-grid"><label v-for="item in menuCatalog" :key="item.key" class="check-item"><input v-model="form.menuKeys" type="checkbox" :value="item.key" /><span>{{ item.label }}</span></label><small>「系统设置」仅管理员可用，业务员至少勾选一项。</small></div></div>
+        <div v-if="form.role === 'operator'" class="field field--wide"><span>应用权限</span><div class="check-grid"><label v-for="appItem in appDefinitions" :key="appItem.definitionId" class="check-item"><input v-model="form.appDefinitionIds" type="checkbox" :value="appItem.definitionId" /><span>{{ appItem.title }}</span></label><small v-if="appDefinitions.length === 0">当前尚未登记带页面能力的微应用模块。</small><small v-else>业务员默认不自动获得新上传应用的访问权，请按需勾选。</small></div></div>
         <div v-if="form.role === 'operator'" class="field field--wide"><span>可管理客户</span><div class="check-grid"><label v-for="customer in customers.filter((item) => item.isActive)" :key="customer.id" class="check-item"><input v-model="form.customerIds" type="checkbox" :value="customer.id" /><span>{{ customer.name }}</span></label></div></div><p v-if="errorMessage" class="form-error field--wide" role="alert">{{ errorMessage }}</p>
       </form>
       <template #footer><button class="secondary-button" type="button" @click="editOpen = false">取消</button><button class="primary-button" type="submit" form="edit-user-form" :disabled="busy || (form.role === 'operator' && form.menuKeys.length === 0)">{{ busy ? '正在保存…' : '保存修改' }}</button></template>

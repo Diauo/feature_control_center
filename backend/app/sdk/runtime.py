@@ -264,6 +264,7 @@ class FeatureContext:
         event_token: str,
         report_schema: dict[str, Any] | None = None,
         report_max_items: int = DEFAULT_REPORT_MAX_ITEMS,
+        storage_dir: str | None = None,
     ) -> None:
         self.request_id = request_id
         self.customer_id = customer_id
@@ -274,6 +275,7 @@ class FeatureContext:
         self._raw_config = dict(config)
         self._data_source_path = data_source_path
         self._cancel_file = cancel_file
+        self._storage_dir = storage_dir
 
     def debug(self, message: object, **context: Any) -> None:
         """Write a debug event through the platform logger."""
@@ -293,6 +295,13 @@ class FeatureContext:
 
     def get_data_source_path(self) -> Path | None:
         return Path(self._data_source_path) if self._data_source_path else None
+
+    def get_storage_dir(self) -> Path | None:
+        if not self._storage_dir:
+            return None
+        path = Path(self._storage_dir)
+        path.mkdir(parents=True, exist_ok=True)
+        return path
 
     def raise_if_cancelled(self) -> None:
         if _cancellation.is_set() or os.path.exists(self._cancel_file):

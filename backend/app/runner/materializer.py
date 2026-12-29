@@ -21,7 +21,11 @@ from app.infrastructure.models import (
 )
 from app.infrastructure.paths import AppPaths
 from app.infrastructure.package_inspector import extract_feature_package
-from app.infrastructure.runtime_permissions import RuntimePermissionError, prepare_runs_root
+from app.infrastructure.runtime_permissions import (
+    RuntimePermissionError,
+    prepare_app_storage_root,
+    prepare_runs_root,
+)
 from app.security.run_snapshot_cipher import RunSnapshotCipher
 
 
@@ -100,6 +104,7 @@ class RunMaterializer:
             config = self.snapshot_cipher.decrypt(request_id, run.config_snapshot_ciphertext)
             secret_keys = json.loads(run.secret_keys_json)
             data_schema = json.loads(version.data_source_schema_json) if version.data_source_schema_json else None
+            storage_schema = json.loads(version.storage_schema_json) if version.storage_schema_json else None
             metadata = json.loads(version.metadata_json)
             report_schema = metadata.get("report") if isinstance(metadata, dict) else None
             package_blob = bytes(version.package_blob)
@@ -109,6 +114,9 @@ class RunMaterializer:
             customer_feature_id = run.customer_feature_id
 
         self._prepare_runs_root()
+        storage_dir: Path | None = None
+        if storage_schema and storage_schema.get("enabled"):
+            storage_dir = self._prepare_storage_dir(customer_feature_id)
         work_dir = (self.runs_root / request_id).resolve()
         if work_dir.parent != self.runs_root:
             raise RunMaterializationError("任务工作目录无效")
@@ -130,10 +138,14 @@ class RunMaterializer:
             data_source_path.write_bytes(data_source.content)
 
         runtime_source = Path(__file__).parents[1] / "sdk" / "runtime.py"
+        mini_app_source = Path(__file__).parents[1] / "sdk" / "mini_app.py"
         bootstrap_source = Path(__file__).parents[1] / "sdk" / "child_bootstrap.py"
         runtime_file = work_dir / "_fcc_runtime.py"
+        mini_app_file = work_dir / "_fcc_mini_app.py"
         bootstrap_file = work_dir / "_fcc_bootstrap.py"
         shutil.copyfile(runtime_source, runtime_file)
+        if mini_app_source.is_file():
+            shutil.copyfile(mini_app_source, mini_app_file)
         shutil.copyfile(bootstrap_source, bootstrap_file)
         legacy_util = work_dir / "app" / "util"
         legacy_util.mkdir(parents=True)
@@ -148,7 +160,14 @@ class RunMaterializer:
         sdk_shim.mkdir()
         (sdk_shim / "__init__.py").write_text(
             "from _fcc_runtime import FeatureCancelled, FeatureContext\n"
-            "__all__ = ['FeatureCancelled', 'FeatureContext']\n",
+            "try:\n"
+            "    from _fcc_mini_app import AppContext, AppHttpError, AppRequest, AppResponse, MiniApp\n"
+            "except ImportError:\n"
+            "    AppContext = AppHttpError = AppRequest = AppResponse = MiniApp = None\n"
+            "__all__ = [\n"
+            "    'AppContext', 'AppHttpError', 'AppRequest', 'AppResponse',\n"
+            "    'FeatureCancelled', 'FeatureContext', 'MiniApp',\n"
+            "]\n",
             encoding="utf-8",
             newline="\n",
         )
@@ -165,6 +184,7 @@ class RunMaterializer:
                     "secretKeys": secret_keys,
                     "packageDir": str(package_dir),
                     "dataSourcePath": str(data_source_path) if data_source_path else None,
+                    "storageDir": str(storage_dir) if storage_dir else None,
                     "cancelFile": str(cancel_file),
                     "eventToken": event_token,
                     "reportSchema": report_schema,
@@ -204,6 +224,29 @@ class RunMaterializer:
             prepare_runs_root(self.runs_root, self.script_identity.gid)
         except RuntimePermissionError as exc:
             raise RunMaterializationError("无法准备任务工作目录权限") from exc
+
+    def _prepare_storage_dir(self, customer_feature_id: str) -> Path:
+        storage_root = self.paths.app_storage_dir.resolve()
+        if self.script_identity.gid is None:
+            storage_root.mkdir(parents=True, exist_ok=True)
+        else:
+            try:
+                prepare_app_storage_root(storage_root, self.script_identity.gid)
+            except RuntimePermissionError as exc:
+                raise RunMaterializationError("无法准备私有存储根目录权限") from exc
+        storage_dir = (storage_root / customer_feature_id).resolve()
+        if storage_dir.parent != storage_root:
+            raise RunMaterializationError("私有存储目录无效")
+        if storage_dir.is_symlink():
+            raise RunMaterializationError("私有存储目录不能是符号链接")
+        storage_dir.mkdir(parents=True, exist_ok=True)
+        try:
+            os.chmod(storage_dir, 0o700)
+            if self.script_identity.uid is not None and self.script_identity.gid is not None:
+                os.chown(storage_dir, self.script_identity.uid, self.script_identity.gid)
+        except OSError as exc:
+            raise RunMaterializationError("无法设置私有存储目录权限") from exc
+        return storage_dir
 
     @staticmethod
     def _safe_target(root: Path, relative: str) -> Path:
