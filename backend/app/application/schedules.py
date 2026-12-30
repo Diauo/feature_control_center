@@ -19,6 +19,7 @@ from app.infrastructure.database import Database
 from app.infrastructure.models import (
     CustomerFeatureModel,
     CustomerModel,
+    FeatureVersionModel,
     ScheduledTaskModel,
     UserCustomerModel,
 )
@@ -29,6 +30,7 @@ _EXPECTED_SCHEDULING_ERRORS = frozenset(
         "CUSTOMER_FEATURE_NOT_FOUND",
         "CUSTOMER_NOT_AVAILABLE",
         "FEATURE_DELETED",
+        "FEATURE_HAS_NO_JOB",
         "FEATURE_NOT_RUNNABLE",
         "FEATURE_VERSION_NOT_READY",
         "FEATURE_ENVIRONMENT_NOT_READY",
@@ -141,8 +143,11 @@ class ScheduleService:
         with self.database.session() as db:
             self._require_customer_access(db, actor, customer_id, require_active=True)
             feature = db.get(CustomerFeatureModel, customer_feature_id)
-            if feature is None or feature.customer_id != customer_id:
+            if feature is None or feature.customer_id != customer_id or feature.is_deleted:
                 raise ConflictError("CUSTOMER_FEATURE_NOT_FOUND", "所选功能不属于当前客户", status=404)
+            version = db.get(FeatureVersionModel, feature.feature_version_id)
+            if version is None or not version.entrypoint:
+                raise ConflictError("FEATURE_HAS_NO_JOB", "该功能仅提供应用页面，不能创建定时任务", status=409)
             task = ScheduledTaskModel(
                 id=uuid.uuid4().hex,
                 customer_id=customer_id,
@@ -200,6 +205,11 @@ class ScheduleService:
             if task is None:
                 raise ConflictError("SCHEDULE_NOT_FOUND", "定时任务不存在", status=404)
             self._require_customer_access(db, actor, task.customer_id, require_active=True)
+            if is_enabled:
+                feature = db.get(CustomerFeatureModel, task.customer_feature_id)
+                version = db.get(FeatureVersionModel, feature.feature_version_id) if feature is not None else None
+                if feature is None or feature.is_deleted or version is None or not version.entrypoint:
+                    raise ConflictError("FEATURE_HAS_NO_JOB", "该功能仅提供应用页面或已删除，不能启用定时任务", status=409)
             task.name = normalized_name
             task.cron_expression = normalized_cron
             task.timezone = timezone_name

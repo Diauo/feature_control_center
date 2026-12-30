@@ -14,7 +14,13 @@ from app.application.settings import SettingsService
 from app.domain.identity import ALL_MENU_KEYS, UserRole, normalize_username
 from app.domain.time import Clock
 from app.infrastructure.database import Database
-from app.infrastructure.models import LoginRateLimitModel, SessionModel, UserMenuGrantModel, UserModel
+from app.infrastructure.models import (
+    LoginRateLimitModel,
+    SessionModel,
+    UserFeatureAppGrantModel,
+    UserMenuGrantModel,
+    UserModel,
+)
 from app.security.crypto import derive_key, digest_value, generate_opaque_token, user_agent_digest
 from app.security.passwords import PasswordService
 
@@ -30,11 +36,17 @@ class AuthContext:
     csrf_token: str
     reauthenticated_at: int | None
     menus: frozenset[str]
+    app_definition_ids: frozenset[str] = frozenset()
 
     def has_menu(self, *keys: str) -> bool:
         if self.role is UserRole.ADMIN:
             return True
         return bool(self.menus.intersection(keys))
+
+    def has_app(self, definition_id: str) -> bool:
+        if self.role is UserRole.ADMIN:
+            return True
+        return definition_id in self.app_definition_ids
 
 
 @dataclass(frozen=True, slots=True)
@@ -368,10 +380,18 @@ class AuthService:
         role = UserRole(user.role)
         if role is UserRole.ADMIN:
             menus = frozenset(ALL_MENU_KEYS)
+            app_definition_ids: frozenset[str] = frozenset()
         else:
             menus = frozenset(
                 db.scalars(
                     select(UserMenuGrantModel.menu_key).where(UserMenuGrantModel.user_id == user.id)
+                )
+            )
+            app_definition_ids = frozenset(
+                db.scalars(
+                    select(UserFeatureAppGrantModel.feature_definition_id).where(
+                        UserFeatureAppGrantModel.user_id == user.id
+                    )
                 )
             )
         return AuthContext(
@@ -384,6 +404,7 @@ class AuthService:
             csrf_token=session.csrf_secret.decode("ascii"),
             reauthenticated_at=session.reauthenticated_at,
             menus=menus,
+            app_definition_ids=app_definition_ids,
         )
 
     def _rate_keys(self, username_normalized: str, client_ip: str) -> tuple[bytes, bytes]:

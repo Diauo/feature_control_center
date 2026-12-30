@@ -10,6 +10,7 @@ export interface UserSummary {
   mustChangePassword: boolean
   customerIds?: string[]
   menuKeys?: MenuKey[]
+  appDefinitionIds?: string[]
   createdAt?: number
   lastLoginAt?: number | null
 }
@@ -64,17 +65,98 @@ export interface DataSourceInfo {
   createdAt: number
 }
 
+export interface AppSchema {
+  title: string
+  description: string
+  group?: string
+  icon: string
+  ui_dir: string
+  server_entrypoint: string | null
+  order: number
+}
+
+export interface StorageSchema {
+  enabled: boolean
+  quota_mb: number
+}
+
+export interface AppDefinitionOption {
+  definitionId: string
+  key?: string | null
+  name: string
+  title: string
+  description: string
+  group?: string
+  icon: string
+  order: number
+}
+
+export interface SidebarAppEntry {
+  customerFeatureId: string | null
+  definitionId: string
+  key?: string | null
+  customerId: string | null
+  customerName: string
+  versionId: string
+  versionNumber: number
+  name: string
+  title: string
+  description: string
+  group?: string
+  icon: string
+  order: number
+  status: FeatureStatus
+  configurationComplete: boolean
+  hasJob: boolean
+  hasBackend: boolean
+  storageEnabled: boolean
+}
+
+export interface ResolvedMiniApp {
+  installed: boolean
+  ready?: boolean
+  definitionId: string
+  key?: string | null
+  definitionName?: string
+  customerId: string
+  customerName: string
+  customerFeatureId?: string
+  versionId?: string
+  versionNumber?: number
+  name?: string
+  title?: string
+  description?: string
+  group?: string
+  icon?: string
+  isEnabled?: boolean
+  status?: FeatureStatus
+  configurationComplete?: boolean
+  hasJob?: boolean
+  hasBackend?: boolean
+  storageEnabled?: boolean
+  entryUrl?: string
+  apiBaseUrl?: string
+  dataSourceSchema?: { filename: string; required: boolean; extensions: string[]; description: string } | null
+  dataSource?: DataSourceInfo | null
+}
+
 export interface CustomerFeature {
   id: string
   customerId: string
   customerName: string
   definitionId: string
+  key?: string | null
   versionId: string
   versionNumber: number
   name: string
   description: string
+  group?: string
   isEnabled: boolean
   status: FeatureStatus
+  hasJob?: boolean
+  hasApp?: boolean
+  appSchema?: AppSchema | null
+  storageSchema?: StorageSchema | null
   maxRuntimeSeconds: number | null
   configurationComplete: boolean
   dataSourceSchema: { filename: string; required: boolean; extensions: string[]; description: string } | null
@@ -94,6 +176,10 @@ export interface FeatureVersion {
   versionNumber: number
   name: string
   description: string
+  group?: string
+  entrypoint?: string
+  hasJob?: boolean
+  hasApp?: boolean
   status: 'PREPARING' | 'READY' | 'DEPENDENCY_FAILED'
   prepareError: string | null
   packageFilename: string
@@ -105,14 +191,28 @@ export interface FeatureVersion {
   configSchema: Record<string, Record<string, unknown>>
   dataSourceSchema: Record<string, unknown> | null
   reportSchema: RunReportSchema | null
+  appSchema?: AppSchema | null
+  storageSchema?: StorageSchema | null
   defaultDataSource: { filename: string; size: number; sha256: string } | null
   environment: { id: string; status: string; requestFingerprint: string; resolvedFingerprint: string | null; failure: string | null } | null
+  activeCustomerCount?: number
+  runCount?: number
+  canDelete?: boolean
+  deleteBlockedReason?: string | null
   createdAt: number
 }
 
 export interface FeatureDefinition {
   id: string
+  key?: string | null
   name: string
+  group?: string
+  hasApp?: boolean
+  activeCustomerCount?: number
+  totalRunCount?: number
+  canDeleteDefinition?: boolean
+  deleteDefinitionBlockedReason?: string | null
+  latestReadyVersionId?: string | null
   createdAt: number
   versions: FeatureVersion[]
 }
@@ -237,5 +337,6 @@ export interface Pagination {
 
 export interface Paginated<T> {
   items: T[]
+  groups?: string[]
   pagination: Pagination
 }

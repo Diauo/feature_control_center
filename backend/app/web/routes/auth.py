@@ -47,6 +47,7 @@ def login():
                 "role": issued.context.role.value,
                 "mustChangePassword": issued.context.must_change_password,
                 "menuKeys": ordered_menu_keys(issued.context.menus),
+                "appDefinitionIds": sorted(issued.context.app_definition_ids),
             }
         },
     )
@@ -107,6 +108,7 @@ def me():
                 "role": context.role.value,
                 "mustChangePassword": context.must_change_password,
                 "menuKeys": ordered_menu_keys(context.menus),
+                "appDefinitionIds": sorted(context.app_definition_ids),
             },
             "customers": customers,
             "csrfToken": context.csrf_token,

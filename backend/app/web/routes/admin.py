@@ -34,12 +34,14 @@ def list_users():
 @require_session_csrf
 def create_user():
     body = json_body()
+    app_definition_ids = _id_list(body["appDefinitionIds"], "INVALID_APP_IDS", "应用权限列表格式无效") if "appDefinitionIds" in body else None
     created = services().identity.create_user(
         actor=g.auth,
         username=str(body.get("username", "")),
         display_name=str(body.get("displayName", "")),
         role=str(body.get("role", "operator")),
         menu_keys=body["menuKeys"] if "menuKeys" in body else None,
+        app_definition_ids=app_definition_ids,
         customer_ids=_string_list(body.get("customerIds", [])),
         request=request_security().metadata(request),
     )
@@ -57,6 +59,7 @@ def update_user(user_id: str):
     active_value = body.get("isActive")
     is_active = active_value if isinstance(active_value, bool) else None
     customer_ids = _string_list(body["customerIds"]) if "customerIds" in body else None
+    app_definition_ids = _id_list(body["appDefinitionIds"], "INVALID_APP_IDS", "应用权限列表格式无效") if "appDefinitionIds" in body else None
     user = services().identity.update_user(
         actor=g.auth,
         user_id=user_id,
@@ -65,9 +68,17 @@ def update_user(user_id: str):
         is_active=is_active,
         customer_ids=customer_ids,
         menu_keys=body["menuKeys"] if "menuKeys" in body else None,
+        app_definition_ids=app_definition_ids,
         request=request_security().metadata(request),
     )
     return jsonify({"user": user})
+
+
+@blueprint.get("/app-definitions")
+@require_menu("users", "feature_admin")
+@require_management_network
+def list_app_definitions():
+    return jsonify({"items": services().features.list_app_definitions()})
 
 
 @blueprint.put("/users/<user_id>/customers")
@@ -200,6 +211,10 @@ def list_audit_logs():
 
 
 def _string_list(value: object) -> list[str]:
+    return _id_list(value, "INVALID_CUSTOMER_IDS", "客户列表格式无效")
+
+
+def _id_list(value: object, code: str, message: str) -> list[str]:
     if not isinstance(value, list) or any(not isinstance(item, str) for item in value):
-        raise ApplicationError("INVALID_CUSTOMER_IDS", "客户列表格式无效", status=400)
+        raise ApplicationError(code, message, status=400)
     return value

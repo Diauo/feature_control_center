@@ -11,6 +11,7 @@ from app.application.bootstrap import BootstrapService
 from app.application.errors import ApplicationError
 from app.application.features import FeatureService
 from app.application.identity import IdentityService
+from app.application.mini_apps import MiniAppService
 from app.application.runs import RunService
 from app.application.schedules import ScheduleService
 from app.application.settings import SettingsService
@@ -18,6 +19,7 @@ from app.application.system_settings import SystemSettingsService
 from app.application.system_operations import SystemOperationsService
 from app.application.system_updates import SystemUpdateService
 from app.domain.time import Clock, SystemClock
+from app.infrastructure.app_host_client import AppHostClient
 from app.infrastructure.database import Database
 from app.infrastructure.instance_manager import InstanceManager
 from app.infrastructure.migration_runner import run_migrations
@@ -30,7 +32,7 @@ from app.security.crypto import PreAuthCsrf
 from app.security.passwords import PasswordService
 from app.web.errors import register_error_handlers
 from app.web.request_security import RequestSecurityResolver
-from app.web.routes import admin, auth, customers, features, health, runs, schedules, setup, system_operations, system_settings, system_updates
+from app.web.routes import admin, apps, auth, customers, features, health, runs, schedules, setup, system_operations, system_settings, system_updates
 from app.web.services import Services
 
 
@@ -78,6 +80,7 @@ def create_app(
         system_operations_service.version,
     )
     config_cipher = ConfigCipher(instance_key)
+    app_host_client = AppHostClient(paths, instance_key)
     resolved_environment_builder = environment_builder or PipRuntimeEnvironmentBuilder(paths)
     feature_service = FeatureService(
         database,
@@ -86,6 +89,17 @@ def create_app(
         app_clock,
         FeaturePackageInspector(),
         config_cipher,
+        app_storage_root=paths.app_storage_dir,
+        app_assets_root=paths.app_assets_dir,
+        on_feature_invalidated=app_host_client.invalidate,
+        on_feature_storage_purge=app_host_client.purge_storage,
+    )
+    mini_apps_service = MiniAppService(
+        database,
+        settings,
+        paths,
+        app_host_client,
+        app_clock,
     )
     run_service = RunService(
         database,
@@ -115,6 +129,8 @@ def create_app(
         bootstrap=bootstrap_service,
         identity=identity_service,
         features=feature_service,
+        mini_apps=mini_apps_service,
+        app_host_client=app_host_client,
         runs=run_service,
         schedules=schedule_service,
         system_settings=system_settings_service,
@@ -135,6 +151,7 @@ def create_app(
         is_feature_package = request.path == "/api/admin/features/versions"
         is_data_source = request.path.startswith("/api/customer-features/") and request.path.endswith("/data-source")
         is_update_package = request.path == "/api/admin/system/updates/packages"
+        is_app_api = request.path.startswith("/api/apps/")
         if (is_feature_package or is_data_source or is_update_package) and length is None:
             raise ApplicationError("UPLOAD_LENGTH_REQUIRED", "上传请求必须包含 Content-Length", status=411)
         if is_feature_package:
@@ -143,6 +160,8 @@ def create_app(
             maximum = settings.data_source_max_bytes() + 1_048_576
         elif is_update_package:
             maximum = settings.update_package_max_bytes() + 1_048_576
+        elif is_app_api:
+            maximum = 20 * 1024 * 1024
         else:
             maximum = 1_048_576
         if length is not None and length > maximum:
@@ -154,6 +173,7 @@ def create_app(
     app.register_blueprint(customers.blueprint)
     app.register_blueprint(admin.blueprint)
     app.register_blueprint(features.blueprint)
+    app.register_blueprint(apps.blueprint)
     app.register_blueprint(runs.blueprint)
     app.register_blueprint(schedules.blueprint)
     app.register_blueprint(system_settings.blueprint)
@@ -199,7 +219,7 @@ def _register_frontend(app: Flask, static_dir: Path) -> None:
     @app.get("/")
     @app.get("/<path:path>")
     def frontend(path: str = ""):
-        if path.startswith("api/"):
+        if path.startswith(("api/", "app-assets/")):
             return jsonify({"error": {"code": "NOT_FOUND", "message": "接口不存在", "details": {}}}), 404
         candidate = static_dir / path
         if path and candidate.is_file():

@@ -31,6 +31,7 @@ const outcomeCopy: Record<ScheduleOutcome, string> = {
   SKIPPED_UNAVAILABLE: '功能不可用，已跳过', QUEUE_FULL: '队列已满', DUPLICATE: '已防重复',
 }
 const activeCount = computed(() => schedules.value.filter((item) => item.isEnabled).length)
+const schedulableFeatures = computed(() => features.value.filter((item) => item.hasJob !== false))
 const timezone = computed(() => schedules.value[0]?.timezone ?? '系统设置时区')
 
 watch([() => session.currentCustomerId, () => session.customerScopeMode], () => { pagination.value.page = 1; void load() }, { immediate: true })
@@ -62,7 +63,7 @@ async function load(): Promise<void> {
 }
 
 function openCreate(): void {
-  const feature = features.value[0]
+  const feature = schedulableFeatures.value[0]
   if (!feature) return
   editingId.value = null
   editingCustomerId.value = session.currentCustomerId
@@ -183,7 +184,7 @@ function readable(reason: unknown, fallback: string): string {
   <section>
     <div class="page-heading">
       <div><h1>定时任务</h1><p>Scheduler 到点只创建一次运行请求，脚本仍由 Runner 执行。系统离线期间的时点不会补跑。</p></div>
-      <button class="primary-button" type="button" :disabled="loading || session.isAllCustomers || features.length === 0" :title="session.isAllCustomers ? '请先选择一个具体客户' : undefined" @click="openCreate">新建定时任务</button>
+      <button class="primary-button" type="button" :disabled="loading || session.isAllCustomers || schedulableFeatures.length === 0" :title="session.isAllCustomers ? '请先选择一个具体客户' : undefined" @click="openCreate">新建定时任务</button>
     </div>
     <div class="metric-grid">
       <article class="metric-card metric-card--primary"><span>当前页已启用</span><strong>{{ activeCount }}</strong><p>共 {{ pagination.total }} 个定时任务</p></article>
@@ -210,7 +211,7 @@ function readable(reason: unknown, fallback: string): string {
     <ModalDialog :open="modalOpen" :title="editingId ? '编辑定时任务' : '新建定时任务'" description="时间按系统时区计算；停用后不会创建新的运行请求。" width="large" :closeable="!busy" @close="modalOpen = false">
       <form id="schedule-form" class="form-grid" @submit.prevent="save">
         <label class="field"><span>任务名称</span><input v-model="form.name" maxlength="120" required /></label>
-        <label class="field"><span>运行功能</span><select v-model="form.customerFeatureId" :disabled="Boolean(editingId)" required><option v-if="editingId" :value="form.customerFeatureId">{{ schedules.find((item) => item.id === editingId)?.featureName ?? '当前功能' }}</option><option v-for="feature in features" :key="feature.id" :value="feature.id">{{ feature.name }} · {{ feature.status }}</option></select><small v-if="editingId">已创建的定时任务不更换功能，避免历史含义变化。</small></label>
+        <label class="field"><span>运行功能</span><select v-model="form.customerFeatureId" :disabled="Boolean(editingId)" required><option v-if="editingId" :value="form.customerFeatureId">{{ schedules.find((item) => item.id === editingId)?.featureName ?? '当前功能' }}</option><option v-for="feature in schedulableFeatures" :key="feature.id" :value="feature.id">{{ feature.name }} · {{ feature.status }}</option></select><small v-if="editingId">已创建的定时任务不更换功能，避免历史含义变化。</small></label>
         <label class="field"><span>周期类型</span><select v-model="form.mode"><option value="DAILY">每天</option><option value="WEEKLY">每周</option><option value="MONTHLY">每月</option><option value="CRON">高级 Cron</option></select></label>
         <label v-if="form.mode !== 'CRON'" class="field"><span>执行时间</span><input v-model="form.time" type="time" required /></label>
         <label v-if="form.mode === 'WEEKLY'" class="field"><span>星期</span><select v-model.number="form.weekday"><option :value="1">星期一</option><option :value="2">星期二</option><option :value="3">星期三</option><option :value="4">星期四</option><option :value="5">星期五</option><option :value="6">星期六</option><option :value="0">星期日</option></select></label>

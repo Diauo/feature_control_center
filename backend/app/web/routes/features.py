@@ -32,15 +32,17 @@ def list_scoped_customer_features():
     customer_id = request.args.get("customerId", "").strip() or None
     if scope not in {"all", "customer"} or (scope == "customer" and not customer_id):
         raise ApplicationError("CUSTOMER_SCOPE_INVALID", "客户范围无效", status=400)
-    items, total = services().features.list_scoped_customer_features(
+    items, total, groups = services().features.list_scoped_customer_features(
         g.auth,
         customer_id=None if scope == "all" else customer_id,
         page=page,
         page_size=page_size,
         search=request.args.get("search", ""),
         status=request.args.get("status", ""),
+        kind=request.args.get("kind", ""),
+        group=request.args.get("group", ""),
     )
-    return jsonify({"items": items, "pagination": pagination_payload(page, page_size, total)})
+    return jsonify({"items": items, "groups": groups, "pagination": pagination_payload(page, page_size, total)})
 
 
 @blueprint.get("/api/customer-features/<feature_id>/data-source")
@@ -110,8 +112,26 @@ def update_config(feature_id: str):
 @require_management_network
 def list_definitions():
     page, page_size = pagination_args()
-    items, total = services().features.list_definitions(page=page, page_size=page_size)
-    return jsonify({"items": items, "pagination": pagination_payload(page, page_size, total)})
+    customer_id = request.args.get("customerId", "").strip() or None
+    membership = request.args.get("membership", "").strip().lower()
+    items, total, groups, installed_count, available_count = services().features.list_definitions(
+        page=page,
+        page_size=page_size,
+        search=request.args.get("search", ""),
+        kind=request.args.get("kind", ""),
+        group=request.args.get("group", ""),
+        customer_id=customer_id,
+        membership=membership,
+        actor=g.auth,
+    )
+    payload: dict[str, object] = {
+        "items": items,
+        "groups": groups,
+        "pagination": pagination_payload(page, page_size, total),
+    }
+    if installed_count is not None and available_count is not None:
+        payload["counts"] = {"installed": installed_count, "available": available_count}
+    return jsonify(payload)
 
 
 @blueprint.post("/api/admin/features/versions")
@@ -121,6 +141,7 @@ def list_definitions():
 def upload_version():
     upload = request.files.get("package")
     customer_id = request.form.get("customerId", "")
+    activate_immediately = request.form.get("activateImmediately", "").strip().lower() in {"1", "true", "yes", "on"}
     if upload is None or not upload.filename or not customer_id:
         raise ApplicationError("FEATURE_UPLOAD_REQUIRED", "请选择功能包和初始客户", status=400)
     maximum = services().settings.package_limits().max_package_bytes
@@ -130,6 +151,7 @@ def upload_version():
         customer_id=customer_id,
         filename=upload.filename,
         content=content,
+        activate_immediately=activate_immediately,
         request=request_security().metadata(request),
     )
     return jsonify(result), 201
@@ -221,6 +243,49 @@ def delete_customer_feature(feature_id: str):
     return jsonify(services().features.delete_customer_feature(
         actor=g.auth,
         customer_feature_id=feature_id,
+        request=request_security().metadata(request),
+    ))
+
+
+@blueprint.delete("/api/admin/feature-versions/<version_id>")
+@require_menu("feature_admin")
+@require_management_network
+@require_session_csrf
+def delete_feature_version(version_id: str):
+    return jsonify(services().features.delete_version(
+        actor=g.auth,
+        version_id=version_id,
+        request=request_security().metadata(request),
+    ))
+
+
+@blueprint.delete("/api/admin/feature-definitions/<definition_id>")
+@require_menu("feature_admin")
+@require_management_network
+@require_session_csrf
+def delete_feature_definition(definition_id: str):
+    return jsonify(services().features.delete_definition(
+        actor=g.auth,
+        definition_id=definition_id,
+        request=request_security().metadata(request),
+    ))
+
+
+@blueprint.post("/api/admin/feature-definitions/<definition_id>/install")
+@require_menu("feature_admin")
+@require_management_network
+@require_session_csrf
+def install_feature_definition(definition_id: str):
+    body = json_body()
+    customer_id = str(body.get("customerId", "")).strip()
+    version_id = str(body.get("versionId", "")).strip() or None
+    if not customer_id:
+        raise ApplicationError("CUSTOMER_REQUIRED", "请先选择一个具体客户", status=400)
+    return jsonify(services().features.install_for_customer(
+        actor=g.auth,
+        definition_id=definition_id,
+        customer_id=customer_id,
+        version_id=version_id,
         request=request_security().metadata(request),
     ))
 

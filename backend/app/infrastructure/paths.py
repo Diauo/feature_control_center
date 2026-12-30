@@ -68,6 +68,18 @@ class AppPaths:
     def backups_dir(self) -> Path:
         return self.data_dir / "backups"
 
+    @property
+    def app_storage_dir(self) -> Path:
+        return self.data_dir / "app-storage"
+
+    @property
+    def app_assets_dir(self) -> Path:
+        return self.temp_dir / "app-assets"
+
+    @property
+    def app_host_dir(self) -> Path:
+        return self.temp_dir / "app-host"
+
     def create_directories(self) -> None:
         self.data_dir.mkdir(parents=True, exist_ok=True)
         self.runtime_cache.mkdir(parents=True, exist_ok=True)
@@ -77,3 +89,6 @@ class AppPaths:
         self.update_control.mkdir(parents=True, exist_ok=True)
         self.releases_dir.mkdir(parents=True, exist_ok=True)
         self.backups_dir.mkdir(parents=True, exist_ok=True)
+        self.app_storage_dir.mkdir(parents=True, exist_ok=True)
+        self.app_assets_dir.mkdir(parents=True, exist_ok=True)
+        self.app_host_dir.mkdir(parents=True, exist_ok=True)

@@ -15,13 +15,27 @@ export function featurePackageExtensions(formats: readonly string[]): string[] {
 }
 
 export interface FeatureUploadResult {
+  version?: {
+    id: string
+    versionNumber: number
+    status: string
+  }
   restored?: boolean
   activatedForCustomer?: boolean
+  activationSkippedReason?: string | null
+  activationNotice?: string | null
 }
 
-export async function uploadFeaturePackage(customerId: string, file: File): Promise<FeatureUploadResult> {
+export async function uploadFeaturePackage(
+  customerId: string,
+  file: File,
+  options?: { activateImmediately?: boolean },
+): Promise<FeatureUploadResult> {
   const body = new FormData()
   body.append('customerId', customerId)
   body.append('package', file)
+  if (options?.activateImmediately) {
+    body.append('activateImmediately', 'true')
+  }
   return await apiRequest<FeatureUploadResult>('/api/admin/features/versions', { method: 'POST', body })
 }

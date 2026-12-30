@@ -67,6 +67,13 @@ class SchedulerSettings:
     misfire_grace_seconds: int
 
 
+@dataclass(frozen=True, slots=True)
+class AppHostSettings:
+    max_warm_workers: int
+    idle_timeout_seconds: int
+    request_timeout_seconds: int
+
+
 class SettingsService:
     def __init__(self, database: Database) -> None:
         self.database = database
@@ -244,6 +251,20 @@ class SettingsService:
             misfire_grace_seconds=self._bounded_value(
                 values.get("scheduler.misfire_grace_seconds"), 60, 0, 3_600
             ),
+        )
+
+    def app_host(self) -> AppHostSettings:
+        values = self._many(
+            {
+                "apps.max_warm_workers",
+                "apps.idle_timeout_seconds",
+                "apps.request_timeout_seconds",
+            }
+        )
+        return AppHostSettings(
+            max_warm_workers=self._bounded_value(values.get("apps.max_warm_workers"), 6, 1, 32),
+            idle_timeout_seconds=self._bounded_value(values.get("apps.idle_timeout_seconds"), 600, 30, 86_400),
+            request_timeout_seconds=self._bounded_value(values.get("apps.request_timeout_seconds"), 30, 3, 300),
         )
 
     def _many(self, keys: set[str]) -> dict[str, Any]:

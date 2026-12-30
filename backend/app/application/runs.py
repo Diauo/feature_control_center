@@ -178,6 +178,8 @@ class RunService:
         version = db.get(FeatureVersionModel, feature.feature_version_id)
         if version is None or version.status != "READY":
             raise ConflictError("FEATURE_VERSION_NOT_READY", "功能依赖尚未准备完成", status=409)
+        if not version.entrypoint:
+            raise ConflictError("FEATURE_HAS_NO_JOB", "该功能仅提供应用页面，不支持任务运行", status=409)
         if version.runtime_environment_id:
             environment = db.get(RuntimeEnvironmentModel, version.runtime_environment_id)
             if environment is None or environment.status != "READY" or not environment.environment_path:

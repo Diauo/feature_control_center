@@ -205,4 +205,26 @@ describe('HomeView 职责边界', () => {
     expect(stopButton.attributes('disabled')).toBeDefined()
     wrapper.unmount()
   })
+
+  it('纯微应用功能不展示运行与急停按钮', async () => {
+    const pureApp: CustomerFeature = {
+      ...feature,
+      id: 'customer-feature-app',
+      hasJob: false,
+      hasApp: true,
+    }
+    vi.mocked(apiRequest).mockImplementation((async (url: string) => {
+      if (url.startsWith('/api/customer-features?')) {
+        return {
+          items: [pureApp],
+          pagination: { page: 1, pageSize: 20, total: 1, totalPages: 1 },
+        }
+      }
+      throw new Error(`Unexpected request: ${url}`)
+    }) as typeof apiRequest)
+    const { wrapper } = await mountHome(['workspace'])
+    expect(wrapper.find('.feature-actions .danger-button').exists()).toBe(false)
+    expect(wrapper.find('.feature-actions').text()).not.toContain('运行')
+    wrapper.unmount()
+  })
 })

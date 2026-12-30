@@ -47,6 +47,21 @@ def prepare_runs_root(runs_root: Path, script_gid: int) -> None:
     _ensure_directory(runs_root, uid=0, gid=script_gid, mode=0o710)
 
 
+def prepare_app_storage_root(storage_root: Path, script_gid: int) -> None:
+    """Allow fcc-script to traverse its assigned customer-feature storage directory only."""
+    _ensure_directory(storage_root, uid=0, gid=script_gid, mode=0o710)
+
+
+def prepare_app_host_root(host_root: Path, web_gid: int) -> None:
+    """Allow Web (fcc) to reach Runner's internal App Host control endpoint while blocking fcc-script."""
+    _ensure_directory(host_root, uid=0, gid=web_gid, mode=0o750)
+
+
+def prepare_app_assets_root(assets_root: Path, web_uid: int, web_gid: int) -> None:
+    """Allow Web (fcc) to extract and serve read-only mini-app static files."""
+    _ensure_directory(assets_root, uid=web_uid, gid=web_gid, mode=0o750)
+
+
 def ensure_log_files_readable(directory: Path, web_gid: int) -> None:
     """把根进程（runner/launcher）写出的系统日志归一为 web 组可读。
 

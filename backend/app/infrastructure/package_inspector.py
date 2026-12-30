@@ -7,7 +7,7 @@ import stat
 import tarfile
 import unicodedata
 import zipfile
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path, PurePosixPath
 from typing import Any, Callable
 
@@ -105,22 +105,21 @@ class FeaturePackageInspector:
                 raise ValidationError("FEATURE_INIT_REQUIRED", "功能包根目录必须包含 __init__.py")
             source_bytes = opened.read_many({initializer.name})[initializer.name]
             source, encoding, encoding_warning = self._decode_source(source_bytes)
-            metadata_literal, functions = self._read_metadata(source)
+            metadata_literal, functions, sync_functions = self._read_metadata(source)
             metadata = normalize_feature_metadata(metadata_literal, set(files))
-            if metadata.entrypoint not in functions:
+            if metadata.entrypoint and metadata.entrypoint not in functions:
                 raise ValidationError("ENTRYPOINT_NOT_FOUND", f"未找到入口函数 {metadata.entrypoint}")
+            if metadata.app_schema and metadata.app_schema.get("server_entrypoint"):
+                server_entry = str(metadata.app_schema["server_entrypoint"])
+                if server_entry not in sync_functions:
+                    raise ValidationError(
+                        "APP_ENTRYPOINT_NOT_FOUND",
+                        f"未找到同步微应用入口函数 {server_entry}",
+                    )
             warnings = list(metadata.warnings)
             if encoding_warning:
                 warnings.append(encoding_warning)
-            metadata = NormalizedFeatureMetadata(
-                name=metadata.name,
-                description=metadata.description,
-                entrypoint=metadata.entrypoint,
-                config_schema=metadata.config_schema,
-                data_source_schema=metadata.data_source_schema,
-                report_schema=metadata.report_schema,
-                warnings=tuple(warnings),
-            )
+            metadata = replace(metadata, warnings=tuple(warnings))
 
             requested: set[str] = set()
             if "requirements.txt" in files:
@@ -225,15 +224,19 @@ class FeaturePackageInspector:
                 raise ValidationError("FEATURE_SOURCE_ENCODING", "__init__.py 必须使用 UTF-8 或兼容的 GB18030") from exc
 
     @staticmethod
-    def _read_metadata(source: str) -> tuple[object, set[str]]:
+    def _read_metadata(source: str) -> tuple[object, set[str], set[str]]:
         try:
             tree = ast.parse(source, filename="__init__.py")
         except SyntaxError as exc:
             raise ValidationError("FEATURE_SOURCE_SYNTAX", f"__init__.py 语法错误：第 {exc.lineno} 行") from exc
         meta_nodes: list[ast.AST] = []
         functions: set[str] = set()
+        sync_functions: set[str] = set()
         for node in tree.body:
-            if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            if isinstance(node, ast.FunctionDef):
+                functions.add(node.name)
+                sync_functions.add(node.name)
+            elif isinstance(node, ast.AsyncFunctionDef):
                 functions.add(node.name)
             if isinstance(node, ast.Assign) and any(
                 isinstance(target, ast.Name) and target.id == "__meta__" for target in node.targets
@@ -245,7 +248,7 @@ class FeaturePackageInspector:
         if len(meta_nodes) != 1:
             raise ValidationError("FEATURE_META_REQUIRED", "__init__.py 必须且只能声明一次 __meta__")
         try:
-            return ast.literal_eval(meta_nodes[0]), functions
+            return ast.literal_eval(meta_nodes[0]), functions, sync_functions
         except (ValueError, TypeError, SyntaxError) as exc:
             raise ValidationError("FEATURE_META_NOT_LITERAL", "__meta__ 只能使用字典、列表、元组和基础字面量") from exc
 
@@ -286,28 +289,37 @@ def allowed_package_extensions(formats: tuple[str, ...]) -> tuple[str, ...]:
     return tuple(suffix for format_id in formats for suffix in PACKAGE_FORMATS.get(format_id, ()))
 
 
-def extract_feature_package(filename: str, content: bytes, target: Path) -> None:
+def extract_feature_package(
+    filename: str,
+    content: bytes,
+    target: Path,
+    *,
+    prefix: str | None = None,
+) -> None:
     format_id = package_format_for_filename(filename)
     if format_id is None:
         raise ValidationError("PACKAGE_FORMAT_UNKNOWN", "功能包扩展名不受支持")
     target = target.resolve()
+    normalized_prefix = prefix.strip("/") + "/" if prefix and prefix.strip("/") else None
     opened = _open_archive(format_id, content, max(len(content) * 1_000, 2_147_483_648))
     try:
+        selected_entries: list[tuple[_Entry, str]] = []
         for entry in opened.entries:
             normalized = _safe_member_name(entry.name)
             if entry.encrypted or entry.is_link or entry.is_special:
                 raise ValidationError("PACKAGE_LINK_FORBIDDEN", "功能包包含链接、特殊文件或加密内容")
+            if normalized_prefix is not None and not normalized.startswith(normalized_prefix):
+                continue
             destination = (target / Path(*PurePosixPath(normalized).parts)).resolve()
             if not destination.is_relative_to(target):
                 raise ValidationError("UNSAFE_PACKAGE_PATH", "功能包路径越界")
             if entry.is_directory:
                 destination.mkdir(parents=True, exist_ok=True)
-        file_names = {entry.name for entry in opened.entries if not entry.is_directory}
-        contents = opened.read_many(file_names)
-        for entry in opened.entries:
-            if entry.is_directory:
-                continue
-            normalized = _safe_member_name(entry.name)
+            else:
+                selected_entries.append((entry, normalized))
+        file_names = {entry.name for entry, _ in selected_entries}
+        contents = opened.read_many(file_names) if file_names else {}
+        for entry, normalized in selected_entries:
             destination = (target / Path(*PurePosixPath(normalized).parts)).resolve()
             destination.parent.mkdir(parents=True, exist_ok=True)
             destination.write_bytes(contents[entry.name])
