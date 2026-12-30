@@ -642,6 +642,15 @@ p {
   background: rgba(215, 0, 21, 0.08);
 }
 
+.stop-summary {
+  display: grid;
+  gap: 6px;
+}
+
+.stop-summary p {
+  margin: 0;
+}
+
 .danger-button {
   background: #d70015;
   color: #fff;
@@ -937,6 +946,13 @@ tbody tr:not(.detail-row):hover > td {
 .feature-card__header h2 {
   margin: 9px 0 0;
   font-size: 20px;
+}
+
+.feature-card__badges {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: flex-end;
+  gap: 6px;
 }
 
 .feature-card__description,

@@ -18,6 +18,7 @@ from sqlalchemy.orm import undefer
 from app.application.audit import RequestMetadata, add_audit
 from app.application.auth import AuthContext, AuthService
 from app.application.errors import ApplicationError, AuthorizationError, ConflictError
+from app.application.runs import ACTIVE_RUN_STATUSES
 from app.application.settings import SettingsService
 from app.domain.feature_metadata import validate_config_value
 from app.domain.identity import MenuKey, UserRole, ValidationError
@@ -652,7 +653,13 @@ class FeatureService:
                 CustomerFeatureModel.customer_id == customer_id,
                 CustomerFeatureModel.is_deleted.is_(False),
             ).order_by(CustomerFeatureModel.display_name)).all()
-            return [self._customer_feature_dict(db, row, customer_name=customer.name) for row in rows]
+            active_runs = self._active_runs_by_feature(db, [row.id for row in rows])
+            return [
+                self._customer_feature_dict(
+                    db, row, customer_name=customer.name, active_run=active_runs.get(row.id)
+                )
+                for row in rows
+            ]
 
     def list_scoped_customer_features(
         self,
@@ -726,8 +733,14 @@ class FeatureService:
             total = len(filtered)
             start = max(0, (page - 1) * page_size)
             paged = filtered[start : start + page_size]
+            active_runs = self._active_runs_by_feature(db, [feature.id for feature, _ in paged])
             return (
-                [self._customer_feature_dict(db, feature, customer_name=name) for feature, name in paged],
+                [
+                    self._customer_feature_dict(
+                        db, feature, customer_name=name, active_run=active_runs.get(feature.id)
+                    )
+                    for feature, name in paged
+                ],
                 total,
                 sorted(groups_set),
             )
@@ -986,7 +999,7 @@ class FeatureService:
             active = db.scalar(
                 select(func.count(RunModel.request_id)).where(
                     RunModel.customer_feature_id == feature.id,
-                    RunModel.status.in_(("QUEUED", "STARTING", "RUNNING", "STOPPING")),
+                    RunModel.status.in_(ACTIVE_RUN_STATUSES),
                 )
             )
             if active:
@@ -1927,8 +1940,30 @@ class FeatureService:
             return
         shutil.rmtree(target, ignore_errors=True)
 
+    @staticmethod
+    def _active_runs_by_feature(db: Any, feature_ids: list[str]) -> dict[str, RunModel]:
+        if not feature_ids:
+            return {}
+        rows = db.scalars(
+            select(RunModel)
+            .where(
+                RunModel.customer_feature_id.in_(feature_ids),
+                RunModel.status.in_(ACTIVE_RUN_STATUSES),
+            )
+            .order_by(RunModel.queued_at, RunModel.request_id)
+        ).all()
+        mapping: dict[str, RunModel] = {}
+        for run in rows:
+            mapping.setdefault(run.customer_feature_id, run)
+        return mapping
+
     def _customer_feature_dict(
-        self, db: Any, feature: CustomerFeatureModel, *, customer_name: str | None = None
+        self,
+        db: Any,
+        feature: CustomerFeatureModel,
+        *,
+        customer_name: str | None = None,
+        active_run: Any = _UNSET,
     ) -> dict[str, Any]:
         version = db.get(FeatureVersionModel, feature.feature_version_id)
         definition = db.get(FeatureDefinitionModel, feature.feature_definition_id)
@@ -1941,6 +1976,21 @@ class FeatureService:
         ))}
         app_schema = self._app_schema(version)
         storage_schema = self._storage_schema(version)
+        has_job = bool(version and version.entrypoint)
+        if active_run is _UNSET:
+            active_run = (
+                db.scalar(
+                    select(RunModel)
+                    .where(
+                        RunModel.customer_feature_id == feature.id,
+                        RunModel.status.in_(ACTIVE_RUN_STATUSES),
+                    )
+                    .order_by(RunModel.queued_at, RunModel.request_id)
+                    .limit(1)
+                )
+                if has_job
+                else None
+            )
         return {
             "id": feature.id,
             "customerId": feature.customer_id,
@@ -1962,6 +2012,16 @@ class FeatureService:
             "configurationComplete": self._config_complete(self._config_schema(version), config_values),
             "dataSourceSchema": self._data_schema(version),
             "dataSource": self._revision_dict(revision) if revision else None,
+            "activeRun": (
+                {
+                    "requestId": active_run.request_id,
+                    "status": active_run.status,
+                    "queuedAt": active_run.queued_at,
+                    "startedAt": active_run.started_at,
+                }
+                if active_run is not None
+                else None
+            ),
             "updatedAt": feature.updated_at,
         }
 
