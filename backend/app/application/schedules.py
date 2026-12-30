@@ -208,12 +208,14 @@ class ScheduleService:
             if is_enabled:
                 feature = db.get(CustomerFeatureModel, task.customer_feature_id)
                 version = db.get(FeatureVersionModel, feature.feature_version_id) if feature is not None else None
-                if feature is None or feature.is_deleted or version is None or not version.entrypoint:
+                effective_entrypoint = (task.entrypoint or (version.entrypoint if version is not None else "") or "").strip()
+                if feature is None or feature.is_deleted or version is None or not effective_entrypoint:
                     raise ConflictError("FEATURE_HAS_NO_JOB", "该功能仅提供应用页面或已删除，不能启用定时任务", status=409)
             task.name = normalized_name
             task.cron_expression = normalized_cron
             task.timezone = timezone_name
             task.is_enabled = is_enabled
+            task.auto_enable_on_config = False
             task.next_run_at = next_run_at
             task.updated_at = now
             add_audit(
@@ -310,6 +312,7 @@ class ScheduleService:
             customer_feature_id = task.customer_feature_id
             expression = task.cron_expression
             timezone_name = task.timezone
+            entrypoint_override = task.entrypoint
 
         grace = self.settings.scheduler().misfire_grace_seconds
         request_id: str | None = None
@@ -324,6 +327,7 @@ class ScheduleService:
                     customer_feature_id=customer_feature_id,
                     schedule_id=task_id,
                     scheduled_for=due_at,
+                    entrypoint_override=entrypoint_override,
                 )
                 request_id = str(run["requestId"])
                 outcome = "DUPLICATE" if duplicate else "ENQUEUED"
@@ -392,6 +396,9 @@ class ScheduleService:
             "featureName": feature.display_name if feature is not None else "已删除功能",
             "featureStatus": feature.status if feature is not None else "MISSING",
             "name": task.name,
+            "presetKey": task.preset_key,
+            "entrypoint": task.entrypoint,
+            "autoEnableOnConfig": bool(task.auto_enable_on_config),
             "cronExpression": task.cron_expression,
             "timezone": task.timezone,
             "isEnabled": task.is_enabled,

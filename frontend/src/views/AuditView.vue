@@ -72,6 +72,7 @@ function actionName(action: string): string {
     'customer_feature.data_source.replace': '替换数据源', 'run.log.download': '下载任务日志',
     'admin.system_log.download': '下载程序日志', 'run.create': '创建运行', 'run.stop': '停止运行',
     'run.stop.request': '停止运行', 'run.stop.bulk': '工作台急停',
+    'schedule.preset.create': '预置定时任务', 'schedule.preset.auto_enabled': '配置完成自动启用定时任务',
     'admin.system_update.upload': '上传系统更新包',
     'admin.system_update.apply_requested': '提交系统更新',
     'admin.system_update.retry_created': '重新创建更新尝试',

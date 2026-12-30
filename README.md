@@ -1,6 +1,6 @@
 # 功能控制中心
 
-功能控制中心是面向多客户的 Python 功能运行与可拔插微应用平台。当前版本 `2.5.0` 在业务员按菜单/微应用授权、工作台急停（一键请求停止功能当前所有活动实例）、功能与用户生命周期管理及通用结构化执行报表的基础上，新增**可拔插微应用底座（Mini-App Runtime）**、**多模块分组导航与 `Ctrl+K` 快捷跳转**，以及**安全自动升级、停用/启用、平台功能库一键开通与单版本/废弃定义精细化删除**。单次报表明细默认上限为 60000，管理员可在系统设置中调整；平台仍不解释商品模型，也不接管失败项重试。
+功能控制中心是面向多客户的 Python 功能运行与可拔插微应用平台。当前版本 `2.6.0` 在业务员按菜单/微应用授权、工作台急停、可拔插微应用底座、多模块分组导航与版本级生命周期管理的基础上，新增**功能包声明式预置定时任务（`__meta__.schedules`）**，支持微应用/功能包在客户开通时自动接入系统定时任务管理并按任务指定不同入口函数（如增量同步与全量对账分离）。单次报表明细默认上限为 60000，管理员可在系统设置中调整；平台仍不解释商品模型，也不接管失败项重试。
 
 平台兼容旧式功能入口，但不会把商品、库存、失败项或网络重试收进平台领域；这些业务规则仍由甲方脚本负责。
 
@@ -288,23 +288,23 @@ rm -rf backend/app/web/static
 cp -R frontend/dist backend/app/web/static
 
 python -m build --wheel backend
-python -m pip download --only-binary=:all: --dest wheelhouse backend/dist/feature_control_center-2.5.1-py3-none-any.whl
+python -m pip download --only-binary=:all: --dest wheelhouse backend/dist/feature_control_center-2.6.1-py3-none-any.whl
 
 fcc-update-package build \
   --wheelhouse wheelhouse \
   --private-key /secure/offline/update-signing-private.pem \
-  --output feature-control-center-2.5.1-linux-x86_64.fcup \
-  --version 2.5.1 \
-  --compatible-from '>=2.5.0,<3.0.0' \
+  --output feature-control-center-2.6.1-linux-x86_64.fcup \
+  --version 2.6.1 \
+  --compatible-from '>=2.6.0,<3.0.0' \
   --platform linux_x86_64 \
   --python-version 3.14 \
-  --database-revision 0014_feature_keys_and_groups \
+  --database-revision 0015_declarative_schedules \
   --notes-file release-notes.txt \
   --rollback-compatible
 ```
 
 `wheelhouse` 必须且只能包含一个目标版本的 `feature-control-center` wheel，并包含其全部间接依赖的兼容 wheel。生成工具不会覆盖已有文件。上传前应在同架构的全新交付容器副本上完成一次升级和回退演练。
-上面是从本版 `2.5.0` 制作后续版 `2.5.1` 的发布示例；制作实际版本时，必须同步替换 wheel 文件名、`--output`、`--version`、`--compatible-from` 和 `--database-revision`，不得直接照抄版本号。
+上面是从本版 `2.6.0` 制作后续版 `2.6.1` 的发布示例；制作实际版本时，必须同步替换 wheel 文件名、`--output`、`--version`、`--compatible-from` 和 `--database-revision`，不得直接照抄版本号。
 
 ## 登录状态为何可以保存
 

@@ -300,6 +300,7 @@ class FeatureVersionModel(Base):
     data_source_schema_json: Mapped[str | None] = mapped_column(Text)
     app_schema_json: Mapped[str | None] = mapped_column(Text)
     storage_schema_json: Mapped[str | None] = mapped_column(Text)
+    schedules_schema_json: Mapped[str | None] = mapped_column(Text)
     package_filename: Mapped[str] = mapped_column(String(255), nullable=False)
     package_sha256: Mapped[bytes] = mapped_column(LargeBinary(32), nullable=False)
     package_size: Mapped[int] = mapped_column(Integer, nullable=False)
@@ -412,6 +413,13 @@ class ScheduledTaskModel(Base):
         Index("ix_scheduled_task_customer", "customer_id", "created_at"),
         Index("ix_scheduled_task_due", "is_enabled", "next_run_at"),
         Index("ix_scheduled_task_feature", "customer_feature_id", "is_enabled"),
+        Index(
+            "uq_scheduled_task_feature_preset",
+            "customer_feature_id",
+            "preset_key",
+            unique=True,
+            sqlite_where=sql_text("preset_key IS NOT NULL"),
+        ),
     )
 
     id: Mapped[str] = mapped_column(String(32), primary_key=True)
@@ -421,6 +429,9 @@ class ScheduledTaskModel(Base):
     customer_feature_id: Mapped[str] = mapped_column(
         String(32), ForeignKey("customer_feature.id", ondelete="CASCADE"), nullable=False
     )
+    preset_key: Mapped[str | None] = mapped_column(String(64))
+    entrypoint: Mapped[str | None] = mapped_column(String(80))
+    auto_enable_on_config: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False)
     name: Mapped[str] = mapped_column(String(120), nullable=False)
     cron_expression: Mapped[str] = mapped_column(String(120), nullable=False)
     timezone: Mapped[str] = mapped_column(String(80), nullable=False)
@@ -474,6 +485,7 @@ class RunModel(Base):
     )
     feature_name: Mapped[str] = mapped_column(String(120), nullable=False)
     version_number: Mapped[int] = mapped_column(Integer, nullable=False)
+    entrypoint_override: Mapped[str | None] = mapped_column(String(80))
     data_source_filename: Mapped[str | None] = mapped_column(String(255))
     config_snapshot_ciphertext: Mapped[bytes] = mapped_column(LargeBinary, nullable=False, deferred=True)
     secret_keys_json: Mapped[str] = mapped_column(Text, nullable=False, default="[]")

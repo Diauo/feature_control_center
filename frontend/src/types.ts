@@ -157,6 +157,7 @@ export interface CustomerFeature {
   hasApp?: boolean
   appSchema?: AppSchema | null
   storageSchema?: StorageSchema | null
+  schedulesSchema?: PresetScheduleSchema[]
   maxRuntimeSeconds: number | null
   configurationComplete: boolean
   dataSourceSchema: { filename: string; required: boolean; extensions: string[]; description: string } | null
@@ -168,6 +169,15 @@ export interface CustomerFeature {
     startedAt: number | null
   } | null
   updatedAt: number
+}
+
+export interface PresetScheduleSchema {
+  key: string
+  name: string
+  cron: string
+  entrypoint: string
+  enabled: boolean
+  description: string
 }
 
 export interface FeatureVersion {
@@ -193,6 +203,7 @@ export interface FeatureVersion {
   reportSchema: RunReportSchema | null
   appSchema?: AppSchema | null
   storageSchema?: StorageSchema | null
+  schedulesSchema?: PresetScheduleSchema[]
   defaultDataSource: { filename: string; size: number; sha256: string } | null
   environment: { id: string; status: string; requestFingerprint: string; resolvedFingerprint: string | null; failure: string | null } | null
   activeCustomerCount?: number
@@ -314,6 +325,9 @@ export interface Schedule {
   featureName: string
   featureStatus: FeatureStatus | 'MISSING'
   name: string
+  presetKey?: string | null
+  entrypoint?: string | null
+  autoEnableOnConfig?: boolean
   cronExpression: string
   timezone: string
   isEnabled: boolean

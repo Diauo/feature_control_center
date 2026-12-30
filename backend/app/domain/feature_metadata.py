@@ -7,6 +7,8 @@ from dataclasses import dataclass
 from pathlib import PurePosixPath
 from typing import Any
 
+from croniter import CroniterBadCronError, croniter
+
 from app.domain.identity import ValidationError
 
 
@@ -61,6 +63,7 @@ class NormalizedFeatureMetadata:
     warnings: tuple[str, ...]
     app_schema: dict[str, Any] | None = None
     storage_schema: dict[str, Any] | None = None
+    schedules_schema: tuple[dict[str, Any], ...] = ()
     key: str | None = None
     group: str = ""
 
@@ -75,6 +78,8 @@ class NormalizedFeatureMetadata:
             "app": self.app_schema,
             "storage": self.storage_schema,
         }
+        if self.schedules_schema:
+            payload["schedules"] = list(self.schedules_schema)
         if self.key:
             payload["key"] = self.key
         if self.group:
@@ -128,6 +133,7 @@ def normalize_feature_metadata(raw: object, archive_files: set[str]) -> Normaliz
     config_schema = _normalize_configs(raw.get("configs", {}), warnings)
     data_source_schema = _normalize_data_source(raw.get("data_source"), archive_files, warnings)
     report_schema = _normalize_report(raw.get("report"))
+    schedules_schema = _normalize_schedules(raw.get("schedules"), entrypoint)
     if "customer" in raw:
         warnings.append("已忽略旧元数据中的 customer；客户归属由平台操作决定。")
     return NormalizedFeatureMetadata(
@@ -140,9 +146,78 @@ def normalize_feature_metadata(raw: object, archive_files: set[str]) -> Normaliz
         warnings=tuple(warnings),
         app_schema=app_schema,
         storage_schema=storage_schema,
+        schedules_schema=schedules_schema,
         key=key,
         group=effective_group,
     )
+
+
+def _normalize_schedules(value: object, default_entrypoint: str) -> tuple[dict[str, Any], ...]:
+    if value is None:
+        return ()
+    if not isinstance(value, (list, tuple)):
+        raise ValidationError("INVALID_SCHEDULES_SCHEMA", "schedules 必须是列表")
+    if len(value) > 10:
+        raise ValidationError("INVALID_SCHEDULES_SCHEMA", "单个功能包最多声明 10 个预置定时任务")
+    normalized: list[dict[str, Any]] = []
+    seen_keys: set[str] = set()
+    for item in value:
+        if not isinstance(item, dict):
+            raise ValidationError("INVALID_SCHEDULES_SCHEMA", "schedules 中的每一项必须是字典")
+        raw_key = item.get("key")
+        if not isinstance(raw_key, str) or not _FEATURE_KEY.fullmatch(unicodedata.normalize("NFKC", raw_key).strip().lower()):
+            raise ValidationError(
+                "INVALID_SCHEDULE_KEY",
+                "预置定时任务 key 须以小写英文字母开头，由 2-64 位小写字母、数字、下划线或短横线组成",
+            )
+        key = unicodedata.normalize("NFKC", raw_key).strip().lower()
+        if key in seen_keys:
+            raise ValidationError("DUPLICATE_SCHEDULE_KEY", f"预置定时任务 key 重复：{key}")
+        seen_keys.add(key)
+
+        name = _clean_text(item.get("name"), f"定时任务 {key} 的名称", 120, required=True)
+        raw_cron = item.get("cron")
+        if not isinstance(raw_cron, str):
+            raise ValidationError("INVALID_SCHEDULE_CRON", f"定时任务 {key} 必须提供 5 段 Cron 表达式")
+        cron_expr = " ".join(raw_cron.strip().split())
+        if not 1 <= len(cron_expr) <= 120 or len(cron_expr.split(" ")) != 5:
+            raise ValidationError("INVALID_SCHEDULE_CRON", f"定时任务 {key} 的 Cron 必须是标准 5 段表达式")
+        try:
+            valid_cron = bool(croniter.is_valid(cron_expr))
+        except (CroniterBadCronError, ValueError, KeyError) as exc:
+            raise ValidationError("INVALID_SCHEDULE_CRON", f"定时任务 {key} 的 Cron 表达式无效") from exc
+        if not valid_cron:
+            raise ValidationError("INVALID_SCHEDULE_CRON", f"定时任务 {key} 的 Cron 表达式无效")
+
+        raw_entry = item.get("entrypoint")
+        if raw_entry is None or raw_entry == "":
+            entry = default_entrypoint
+        elif isinstance(raw_entry, str) and _ENTRYPOINT.fullmatch(raw_entry.strip()):
+            entry = raw_entry.strip()
+        else:
+            raise ValidationError("INVALID_SCHEDULE_ENTRYPOINT", f"定时任务 {key} 的 entrypoint 无效")
+        if not entry:
+            raise ValidationError(
+                "SCHEDULE_REQUIRES_ENTRYPOINT",
+                f"定时任务 {key} 必须指向一个有效的入口函数（或在顶层声明 entrypoint）",
+            )
+
+        enabled = item.get("enabled", True)
+        if not isinstance(enabled, bool):
+            raise ValidationError("INVALID_SCHEDULE_ENABLED", f"定时任务 {key} 的 enabled 必须是布尔值")
+
+        description = _clean_text(item.get("description", ""), f"定时任务 {key} 的说明", 200, required=False)
+        normalized.append(
+            {
+                "key": key,
+                "name": name,
+                "cron": cron_expr,
+                "entrypoint": entry,
+                "enabled": enabled,
+                "description": description,
+            }
+        )
+    return tuple(normalized)
 
 
 def _normalize_storage(value: object) -> dict[str, Any] | None:

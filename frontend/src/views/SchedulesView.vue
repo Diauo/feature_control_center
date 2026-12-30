@@ -198,11 +198,11 @@ function readable(reason: unknown, fallback: string): string {
     <article v-else class="content-card table-card"><div class="table-scroll"><table><thead><tr><th v-if="session.isAllCustomers">客户</th><th>任务</th><th>周期</th><th>下次执行</th><th>最近处理</th><th>状态</th><th class="align-right">操作</th></tr></thead><tbody>
       <tr v-for="item in schedules" :key="item.id">
         <td v-if="session.isAllCustomers"><span class="customer-badge">{{ item.customerName }}</span></td>
-        <td><strong>{{ item.name }}</strong><small class="block-copy">{{ item.featureName }}</small></td>
+        <td><strong>{{ item.name }}</strong> <span v-if="item.presetKey" class="capability-badge">功能包预置</span><small class="block-copy">{{ item.featureName }}<template v-if="item.entrypoint"> · 入口 {{ item.entrypoint }}</template></small></td>
         <td><span class="mono-cell">{{ item.cronExpression }}</span><small class="block-copy">{{ item.timezone }}</small></td>
         <td class="nowrap">{{ item.isEnabled ? formatTime(item.nextRunAt, item.timezone) : '已停用' }}</td>
         <td><template v-if="item.lastOutcome"><span class="status-pill" :class="outcomeClass(item.lastOutcome)">{{ outcomeCopy[item.lastOutcome] }}</span><small class="block-copy">{{ item.lastMessage }}</small><RouterLink v-if="item.lastRunRequestId" class="text-link block-copy" :to="`/runs/${item.lastRunRequestId}`">查看本次运行</RouterLink></template><span v-else>—</span></td>
-        <td><span class="status-pill" :class="item.isEnabled ? 'status-pill--on' : 'status-pill--off'">{{ item.isEnabled ? '启用' : '停用' }}</span><small v-if="item.missedCount" class="block-copy">累计错过 {{ item.missedCount }} 次</small></td>
+        <td><span class="status-pill" :class="item.isEnabled ? 'status-pill--on' : 'status-pill--off'">{{ item.isEnabled ? '启用' : '停用' }}</span><small v-if="item.autoEnableOnConfig && !item.isEnabled" class="block-copy">补齐必填配置后将自动启用</small><small v-if="item.missedCount" class="block-copy">累计错过 {{ item.missedCount }} 次</small></td>
         <td class="align-right"><div class="table-actions"><button class="text-button" type="button" @click="openEdit(item)">编辑</button><button class="text-button text-button--danger" type="button" :disabled="busy" @click="remove(item)">删除</button></div></td>
       </tr>
     </tbody></table></div></article>

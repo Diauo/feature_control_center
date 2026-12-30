@@ -109,7 +109,7 @@ class RunMaterializer:
             report_schema = metadata.get("report") if isinstance(metadata, dict) else None
             package_blob = bytes(version.package_blob)
             package_filename = version.package_filename
-            entrypoint = version.entrypoint
+            entrypoint = (run.entrypoint_override or version.entrypoint or "").strip()
             customer_id = run.customer_id
             customer_feature_id = run.customer_feature_id
 
