@@ -105,8 +105,13 @@ def test_security_headers_health_and_spa_fallback(client):
     live = client.get("/api/health/live")
     assert live.status_code == 200
     assert live.headers["X-Frame-Options"] == "DENY"
+    assert live.headers["Cross-Origin-Opener-Policy"] == "same-origin"
     assert "frame-ancestors 'none'" in live.headers["Content-Security-Policy"]
     assert live.headers["Cache-Control"] == "no-store"
+
+    lan_http = client.get("/api/health/live", base_url="http://192.168.1.10:49088")
+    assert lan_http.status_code == 200
+    assert "Cross-Origin-Opener-Policy" not in lan_http.headers
 
     ready = client.get("/api/health/ready")
     assert ready.status_code == 200

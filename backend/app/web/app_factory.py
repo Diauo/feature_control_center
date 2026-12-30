@@ -202,13 +202,20 @@ def _register_security_headers(app: Flask) -> None:
         )
         response.headers.setdefault("X-Content-Type-Options", "nosniff")
         response.headers.setdefault("X-Frame-Options", "DENY")
-        response.headers.setdefault("Cross-Origin-Opener-Policy", "same-origin")
         response.headers.setdefault("Cross-Origin-Resource-Policy", "same-origin")
         response.headers.setdefault("X-Permitted-Cross-Domain-Policies", "none")
         response.headers.setdefault("Referrer-Policy", "no-referrer")
         response.headers.setdefault("Permissions-Policy", "camera=(), microphone=(), geolocation=()")
         resolver = app.extensions["fcc_request_security"]
-        if resolver.resolve(request).secure:
+        resolved = resolver.resolve(request)
+        raw_host = (request.host or "").strip().lower()
+        if raw_host.startswith("["):
+            hostname = raw_host[1 : raw_host.find("]")] if "]" in raw_host else raw_host
+        else:
+            hostname = raw_host.split(":", 1)[0]
+        if resolved.secure or hostname in {"localhost", "127.0.0.1", "::1"} or hostname.endswith(".localhost"):
+            response.headers.setdefault("Cross-Origin-Opener-Policy", "same-origin")
+        if resolved.secure:
             response.headers.setdefault("Strict-Transport-Security", "max-age=31536000")
         if response.content_type and response.content_type.startswith("application/json"):
             response.headers.setdefault("Cache-Control", "no-store")
