@@ -37,6 +37,11 @@ def test_report_limit_migration_preserves_existing_details(tmp_path: Path) -> No
                 status VARCHAR(32) NOT NULL
             );
 
+            CREATE TABLE scheduled_task (
+                id VARCHAR(32) NOT NULL PRIMARY KEY,
+                customer_feature_id VARCHAR(32) NOT NULL
+            );
+
             CREATE TABLE run (
                 request_id VARCHAR(32) NOT NULL PRIMARY KEY
             );
@@ -109,7 +114,7 @@ def test_report_limit_migration_preserves_existing_details(tmp_path: Path) -> No
 
     with sqlite3.connect(database) as connection:
         assert connection.execute("SELECT version_num FROM alembic_version").fetchone() == (
-            "0014_feature_keys_and_groups",
+            "0015_declarative_schedules",
         )
         assert connection.execute(
             "SELECT menu_key FROM user_menu_grant WHERE user_id = 'operator-user-0001' ORDER BY menu_key"

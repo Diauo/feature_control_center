@@ -116,6 +116,13 @@ class FeaturePackageInspector:
                         "APP_ENTRYPOINT_NOT_FOUND",
                         f"未找到同步微应用入口函数 {server_entry}",
                     )
+            for schedule_spec in metadata.schedules_schema:
+                sched_entry = str(schedule_spec.get("entrypoint") or "")
+                if sched_entry and sched_entry not in functions:
+                    raise ValidationError(
+                        "SCHEDULE_ENTRYPOINT_NOT_FOUND",
+                        f"未找到定时任务入口函数 {sched_entry}",
+                    )
             warnings = list(metadata.warnings)
             if encoding_warning:
                 warnings.append(encoding_warning)

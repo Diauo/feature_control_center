@@ -19,6 +19,7 @@ from app.application.audit import RequestMetadata, add_audit
 from app.application.auth import AuthContext, AuthService
 from app.application.errors import ApplicationError, AuthorizationError, ConflictError
 from app.application.runs import ACTIVE_RUN_STATUSES
+from app.application.schedules import CronSchedule
 from app.application.settings import SettingsService
 from app.domain.feature_metadata import validate_config_value
 from app.domain.identity import MenuKey, UserRole, ValidationError
@@ -210,6 +211,15 @@ class FeatureService:
                     actor_user_id=actor.user_id,
                     now=now,
                 )
+                self._provision_preset_schedules(
+                    db,
+                    feature=deleted_registration,
+                    version=duplicate_version,
+                    actor_user_id=actor.user_id,
+                    session_id=actor.session_id,
+                    request=request,
+                    now=now,
+                )
                 revived_feature_id = deleted_registration.id
                 add_audit(
                     db,
@@ -295,6 +305,7 @@ class FeatureService:
                 data_source_schema_json=json.dumps(package.metadata.data_source_schema, ensure_ascii=False, separators=(",", ":")) if package.metadata.data_source_schema else None,
                 app_schema_json=json.dumps(package.metadata.app_schema, ensure_ascii=False, separators=(",", ":")) if package.metadata.app_schema else None,
                 storage_schema_json=json.dumps(package.metadata.storage_schema, ensure_ascii=False, separators=(",", ":")) if package.metadata.storage_schema else None,
+                schedules_schema_json=json.dumps(list(package.metadata.schedules_schema), ensure_ascii=False, separators=(",", ":")) if package.metadata.schedules_schema else None,
                 package_filename=package.package_filename,
                 package_sha256=package.package_sha256,
                 package_size=len(package.package_content),
@@ -334,6 +345,15 @@ class FeatureService:
                     actor_user_id=actor.user_id,
                     now=now,
                 )
+                self._provision_preset_schedules(
+                    db,
+                    feature=customer_feature,
+                    version=version,
+                    actor_user_id=actor.user_id,
+                    session_id=actor.session_id,
+                    request=request,
+                    now=now,
+                )
             activated = customer_feature is None or restored
             activation_skipped_reason: str | None = None
             activation_notice: str | None = None
@@ -363,6 +383,15 @@ class FeatureService:
                     )
                     customer_feature.current_data_source_revision_id = revision.id
                 customer_feature.status = self._derive_status(customer_feature, version, package.metadata.data_source_schema)
+                self._provision_preset_schedules(
+                    db,
+                    feature=customer_feature,
+                    version=version,
+                    actor_user_id=actor.user_id,
+                    session_id=actor.session_id,
+                    request=request,
+                    now=now,
+                )
             elif not restored and activate_immediately:
                 active_runs = db.scalar(
                     select(func.count(RunModel.request_id)).where(
@@ -877,6 +906,15 @@ class FeatureService:
                     actor_user_id=actor.user_id,
                     now=now,
                 )
+                self._provision_preset_schedules(
+                    db,
+                    feature=existing,
+                    version=version,
+                    actor_user_id=actor.user_id,
+                    session_id=actor.session_id,
+                    request=request,
+                    now=now,
+                )
                 add_audit(
                     db,
                     now=now,
@@ -955,6 +993,15 @@ class FeatureService:
                     db.flush()
                     copied.current_data_source_revision_id = revision.id
                 copied.status = self._derive_status(copied, version, self._data_schema(version))
+                self._provision_preset_schedules(
+                    db,
+                    feature=copied,
+                    version=version,
+                    actor_user_id=actor.user_id,
+                    session_id=actor.session_id,
+                    request=request,
+                    now=now,
+                )
                 add_audit(
                     db,
                     now=now,
@@ -1398,6 +1445,15 @@ class FeatureService:
                     feature.current_data_source_revision_id = revision.id
                 feature.status = self._derive_status(feature, version, self._data_schema(version))
 
+            self._provision_preset_schedules(
+                db,
+                feature=feature,
+                version=version,
+                actor_user_id=actor.user_id,
+                session_id=actor.session_id,
+                request=request,
+                now=now,
+            )
             add_audit(
                 db,
                 now=now,
@@ -1583,6 +1639,15 @@ class FeatureService:
         feature.updated_at = now
         feature.status = self._derive_status(feature, version, schema)
         db.flush()
+        self._provision_preset_schedules(
+            db,
+            feature=feature,
+            version=version,
+            actor_user_id=actor.user_id,
+            session_id=actor.session_id,
+            request=request,
+            now=now,
+        )
         add_audit(
             db,
             now=now,
@@ -1692,6 +1757,14 @@ class FeatureService:
             if not self._config_complete(schema, stored):
                 raise ConflictError("CONFIG_REQUIRED", "仍有必填配置未设置")
             feature.updated_at = now
+            self._auto_enable_preset_schedules(
+                db,
+                feature=feature,
+                actor_user_id=actor.user_id,
+                session_id=actor.session_id,
+                request=request,
+                now=now,
+            )
             add_audit(db, now=now, request=request, action="admin.customer_feature.config.update", outcome="success", actor_user_id=actor.user_id, session_id=actor.session_id, target_type="customer_feature", target_id=feature.id, details={"changedKeys": sorted(values), "clearedKeys": sorted(clear_secrets)})
         self._notify_invalidated(customer_feature_id)
         return self.get_config(actor, customer_feature_id)
@@ -1907,6 +1980,153 @@ class FeatureService:
     def _storage_schema(version: FeatureVersionModel | None) -> dict[str, Any] | None:
         return json.loads(version.storage_schema_json) if version and version.storage_schema_json else None
 
+    @staticmethod
+    def _schedules_schema(version: FeatureVersionModel | None) -> list[dict[str, Any]]:
+        if version is None or not version.schedules_schema_json:
+            return []
+        parsed = json.loads(version.schedules_schema_json)
+        return parsed if isinstance(parsed, list) else []
+
+    def _provision_preset_schedules(
+        self,
+        db: Any,
+        *,
+        feature: CustomerFeatureModel,
+        version: FeatureVersionModel,
+        actor_user_id: str | None,
+        session_id: str | None,
+        request: RequestMetadata,
+        now: int,
+    ) -> list[ScheduledTaskModel]:
+        """Idempotently register declarative schedules declared in __meta__.schedules."""
+        specs = self._schedules_schema(version)
+        if not specs:
+            return []
+        stored_configs = {
+            row.config_key: row
+            for row in db.scalars(
+                select(FeatureConfigValueModel).where(
+                    FeatureConfigValueModel.customer_feature_id == feature.id
+                )
+            )
+        }
+        config_complete = self._config_complete(self._config_schema(version), stored_configs)
+        existing_rows = {
+            row.preset_key: row
+            for row in db.scalars(
+                select(ScheduledTaskModel).where(
+                    ScheduledTaskModel.customer_feature_id == feature.id,
+                    ScheduledTaskModel.preset_key.is_not(None),
+                )
+            )
+        }
+        timezone_name = self.settings.timezone_name()
+        created: list[ScheduledTaskModel] = []
+        for spec in specs:
+            key = str(spec["key"])
+            entrypoint_spec = str(spec.get("entrypoint") or version.entrypoint or "").strip()
+            entrypoint_override = entrypoint_spec if entrypoint_spec and entrypoint_spec != version.entrypoint else None
+            existing = existing_rows.get(key)
+            if existing is not None:
+                # Respect operator edits to name/cron/is_enabled; only keep entrypoint target aligned.
+                if existing.entrypoint != entrypoint_override:
+                    existing.entrypoint = entrypoint_override
+                    existing.updated_at = now
+                continue
+            cron_expr = CronSchedule.normalize(str(spec["cron"]))
+            wants_enabled = bool(spec.get("enabled", True))
+            should_enable = wants_enabled and config_complete
+            auto_enable = wants_enabled and not config_complete
+            next_run_at = CronSchedule.next_after(cron_expr, now, timezone_name) if should_enable else None
+            task = ScheduledTaskModel(
+                id=uuid.uuid4().hex,
+                customer_id=feature.customer_id,
+                customer_feature_id=feature.id,
+                preset_key=key,
+                entrypoint=entrypoint_override,
+                auto_enable_on_config=auto_enable,
+                name=str(spec["name"])[:120],
+                cron_expression=cron_expr,
+                timezone=timezone_name,
+                is_enabled=should_enable,
+                next_run_at=next_run_at,
+                last_scheduled_for=None,
+                last_handled_at=None,
+                last_run_request_id=None,
+                last_outcome=None,
+                last_message=None,
+                missed_count=0,
+                created_at=now,
+                updated_at=now,
+                created_by=actor_user_id,
+            )
+            db.add(task)
+            db.flush()
+            add_audit(
+                db,
+                now=now,
+                request=request,
+                action="schedule.preset.create",
+                outcome="success",
+                actor_user_id=actor_user_id,
+                session_id=session_id,
+                target_type="schedule",
+                target_id=task.id,
+                details={
+                    "customerFeatureId": feature.id,
+                    "presetKey": key,
+                    "cron": cron_expr,
+                    "entrypoint": entrypoint_override or version.entrypoint,
+                    "enabled": should_enable,
+                    "autoEnableOnConfig": auto_enable,
+                },
+            )
+            created.append(task)
+        return created
+
+    def _auto_enable_preset_schedules(
+        self,
+        db: Any,
+        *,
+        feature: CustomerFeatureModel,
+        actor_user_id: str | None,
+        session_id: str | None,
+        request: RequestMetadata,
+        now: int,
+    ) -> None:
+        pending = db.scalars(
+            select(ScheduledTaskModel).where(
+                ScheduledTaskModel.customer_feature_id == feature.id,
+                ScheduledTaskModel.auto_enable_on_config.is_(True),
+            )
+        ).all()
+        if not pending:
+            return
+        timezone_name = self.settings.timezone_name()
+        for task in pending:
+            task.auto_enable_on_config = False
+            if not task.is_enabled:
+                task.is_enabled = True
+                task.timezone = timezone_name
+                task.next_run_at = CronSchedule.next_after(task.cron_expression, now, timezone_name)
+                task.updated_at = now
+                add_audit(
+                    db,
+                    now=now,
+                    request=request,
+                    action="schedule.preset.auto_enabled",
+                    outcome="success",
+                    actor_user_id=actor_user_id,
+                    session_id=session_id,
+                    target_type="schedule",
+                    target_id=task.id,
+                    details={
+                        "customerFeatureId": feature.id,
+                        "presetKey": task.preset_key,
+                        "cron": task.cron_expression,
+                    },
+                )
+
     def _notify_invalidated(self, customer_feature_id: str) -> None:
         if self.on_feature_invalidated is not None:
             try:
@@ -2008,6 +2228,7 @@ class FeatureService:
             "hasApp": app_schema is not None,
             "appSchema": app_schema,
             "storageSchema": storage_schema,
+            "schedulesSchema": self._schedules_schema(version),
             "maxRuntimeSeconds": feature.max_runtime_seconds,
             "configurationComplete": self._config_complete(self._config_schema(version), config_values),
             "dataSourceSchema": self._data_schema(version),
@@ -2076,6 +2297,7 @@ class FeatureService:
             "reportSchema": json.loads(version.metadata_json).get("report"),
             "appSchema": app_schema,
             "storageSchema": storage_schema,
+            "schedulesSchema": self._schedules_schema(version),
             "defaultDataSource": {"filename": default.filename, "size": default.size, "sha256": default.sha256.hex()} if default else None,
             "environment": {"id": environment.id, "status": environment.status, "requestFingerprint": environment.request_fingerprint, "resolvedFingerprint": environment.resolved_fingerprint, "failure": environment.failure_summary} if environment else None,
             "activeCustomerCount": active_customer_count,

@@ -100,6 +100,7 @@ class RunService:
         customer_feature_id: str,
         schedule_id: str,
         scheduled_for: int,
+        entrypoint_override: str | None = None,
     ) -> tuple[dict[str, Any], bool]:
         """Create one idempotent scheduled run; the trigger key survives Scheduler restarts."""
         now = self.clock.now()
@@ -125,6 +126,7 @@ class RunService:
                     trigger_key=trigger_key,
                     created_by=None,
                     scheduled_for=scheduled_for,
+                    entrypoint_override=entrypoint_override,
                 )
                 db.flush()
                 return self._run_dict(run), False
@@ -148,6 +150,7 @@ class RunService:
         trigger_key: str | None,
         created_by: str | None,
         scheduled_for: int | None,
+        entrypoint_override: str | None = None,
     ) -> RunModel:
         active_update = db.scalar(
             select(SystemUpdateModel.id).where(SystemUpdateModel.status.in_(("PENDING", "APPLYING"))).limit(1)
@@ -178,7 +181,9 @@ class RunService:
         version = db.get(FeatureVersionModel, feature.feature_version_id)
         if version is None or version.status != "READY":
             raise ConflictError("FEATURE_VERSION_NOT_READY", "功能依赖尚未准备完成", status=409)
-        if not version.entrypoint:
+        normalized_override = (entrypoint_override or "").strip() or None
+        effective_entrypoint = normalized_override or version.entrypoint
+        if not effective_entrypoint:
             raise ConflictError("FEATURE_HAS_NO_JOB", "该功能仅提供应用页面，不支持任务运行", status=409)
         if version.runtime_environment_id:
             environment = db.get(RuntimeEnvironmentModel, version.runtime_environment_id)
@@ -241,6 +246,7 @@ class RunService:
             data_source_revision_id=revision.id if revision else None,
             feature_name=feature.display_name,
             version_number=version.version_number,
+            entrypoint_override=normalized_override,
             data_source_filename=revision.filename if revision else None,
             config_snapshot_ciphertext=self.snapshot_cipher.encrypt(request_id, config),
             secret_keys_json=json.dumps(secret_keys, ensure_ascii=False, separators=(",", ":")),

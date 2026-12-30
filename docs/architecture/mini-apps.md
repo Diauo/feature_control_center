@@ -47,6 +47,7 @@
 
 - 数据库迁移 `0013_mini_apps`：为 `feature_version` 增加 `app_schema_json`、`storage_schema_json`，并新增 `user_feature_app_grant (user_id, feature_definition_id)` 表。
 - 数据库迁移 `0014_feature_keys_and_groups`：为 `feature_definition` 增加 `feature_key` 唯一索引列，使跨版本改名稳定归并到同一定义。
+- 数据库迁移 `0015_declarative_schedules`：支持 `__meta__.schedules` 声明式预置定时任务（含 `preset_key` 幂等去重、可选自定义 `entrypoint` 与 `auto_enable_on_config` 配置就绪自动激活），微应用缓存刷新自动纳入系统「定时任务」统一管理。
 - 管理员默认可访问全部微应用；业务员默认**不自动获得**新上传微应用的访问权，需管理员在「用户管理」中按应用模块显式勾选授权（即时生效，无需重新登录），同时叠加客户归属隔离校验。
 - 左侧导航栏在固定系统导航下方动态展示「业务应用」区：应用超过 5 个或存在 2 个及以上分组时自动按分组折叠，支持个人常用星标置顶；新增 `/apps`「应用中心」卡片总览页，顶部与全局快捷键 `Ctrl + K` 提供快捷跳转（支持通过 `_fcc_bridge.js` 穿透微应用 iframe 呼出）。
 - 宿主页（`AppHostView`）采用 100vh 锁定视口消除双滚动条，通过沙箱 `iframe` + `/app-assets/_fcc_bridge.js` 自动桥接 CSRF、登录过期、平台通知、页面打印、`Ctrl + K` 转发以及微应用自定义顶栏动作（`setHostActions` / `onHostAction`，渲染于「配置」左侧）；代理响应头 `X-FCC-Active-Version-Id` 发现当前客户版本切换时，宿主页顶部弹出非阻断式「立即刷新到新版」提示条，不打断操作员当前任务。
