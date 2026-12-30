@@ -150,13 +150,29 @@ describe('HomeView 职责边界', () => {
     wrapper.unmount()
   })
 
-  it('没有运行记录菜单时，运行后不跳转仅提示', async () => {
-    mockLoadAndRun()
+  it('没有运行记录菜单时，运行后不跳转并刷新出运行状态与可用急停按钮', async () => {
+    let started = false
+    vi.mocked(apiRequest).mockImplementation((async (url: string, init?: RequestInit) => {
+      if (url.startsWith('/api/customer-features?')) {
+        return {
+          items: [started ? runningFeature : feature],
+          pagination: { page: 1, pageSize: 20, total: 1, totalPages: 1 },
+        }
+      }
+      if (url.endsWith('/runs') && init?.method === 'POST') {
+        started = true
+        return { run: { requestId: 'run-9' } }
+      }
+      throw new Error(`Unexpected request: ${url}`)
+    }) as typeof apiRequest)
     const { wrapper, router } = await mountHome(['workspace'])
+    expect(wrapper.get('.feature-actions .danger-button').attributes('disabled')).toBeDefined()
     await wrapper.get('.feature-actions .primary-button').trigger('click')
     await flushPromises()
     expect(router.currentRoute.value.path).toBe('/')
     expect(vi.mocked(notify.success)).toHaveBeenCalled()
+    expect(wrapper.text()).toContain('运行中')
+    expect(wrapper.get('.feature-actions .danger-button').attributes('disabled')).toBeUndefined()
     wrapper.unmount()
   })
 

@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, onBeforeUnmount, ref, watch } from 'vue'
+import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { useRouter } from 'vue-router'
 
 import ModalDialog from '@/components/ModalDialog.vue'
@@ -39,7 +39,32 @@ const runStatusCopy: Record<string, string> = {
 const stopTarget = ref<CustomerFeature | null>(null)
 const stopBusy = ref(false)
 const stopError = ref('')
-const stopRefreshTimers: number[] = []
+let pollTimer: number | null = null
+
+function clearPollTimer(): void {
+  if (pollTimer !== null) {
+    window.clearTimeout(pollTimer)
+    pollTimer = null
+  }
+}
+
+function scheduleActiveRunPoll(): void {
+  clearPollTimer()
+  const activeRuns = features.value.map((item) => item.activeRun).filter(Boolean)
+  if (activeRuns.length === 0) return
+  const delay = activeRuns.some((run) => run?.status === 'STOPPING') ? 2500 : 5000
+  pollTimer = window.setTimeout(() => {
+    pollTimer = null
+    if (!document.hidden) void load({ silent: true })
+    else scheduleActiveRunPoll()
+  }, delay)
+}
+
+function handleVisibilityChange(): void {
+  if (!document.hidden && scopeReady.value) {
+    void load({ silent: true })
+  }
+}
 
 function stopDisabled(feature: CustomerFeature): boolean {
   return !scopeReady.value || loading.value || busyId.value === feature.id || stopBusy.value
@@ -62,14 +87,6 @@ function closeStop(): void {
   stopTarget.value = null
 }
 
-function scheduleStopRefresh(): void {
-  stopRefreshTimers.forEach((timer) => window.clearTimeout(timer))
-  stopRefreshTimers.length = 0
-  for (const delay of [2500, 12000, 20000]) {
-    stopRefreshTimers.push(window.setTimeout(() => { void load() }, delay))
-  }
-}
-
 async function confirmStop(): Promise<void> {
   const feature = stopTarget.value
   if (!feature) return
@@ -88,8 +105,7 @@ async function confirmStop(): Promise<void> {
     } else {
       notify.success('当前没有运行中的任务', { description: `${feature.customerName} · ${feature.name}` })
     }
-    await load()
-    scheduleStopRefresh()
+    await load({ silent: true })
   } catch (reason) {
     stopError.value = reason instanceof ApiError ? reason.message : '停止请求失败，请稍后重试'
   } finally {
@@ -97,11 +113,11 @@ async function confirmStop(): Promise<void> {
   }
 }
 
-async function load(): Promise<void> {
+async function load(options: { silent?: boolean } = {}): Promise<void> {
   const customerId = session.currentCustomerId
   if (!customerId && !session.isAllCustomers) return
   const sequence = ++requestSequence
-  loading.value = true
+  if (!options.silent) loading.value = true
   error.value = ''
   try {
     const query = new URLSearchParams({
@@ -116,11 +132,12 @@ async function load(): Promise<void> {
     features.value = result.items
     pagination.value = result.pagination
     displayedScope.value = session.isAllCustomers ? 'all' : customerId ?? ''
+    scheduleActiveRunPoll()
   } catch (reason) {
     if (sequence !== requestSequence) return
     error.value = reason instanceof ApiError ? reason.message : '功能列表加载失败'
   } finally {
-    if (sequence === requestSequence) loading.value = false
+    if (sequence === requestSequence && !options.silent) loading.value = false
   }
 }
 
@@ -164,6 +181,7 @@ async function startRun(feature: CustomerFeature): Promise<void> {
       await router.push(`/runs/${result.run.requestId}`)
     } else {
       notify.success('任务已提交', { description: `${feature.customerName} · 任务已开始执行` })
+      await load({ silent: true })
     }
   } catch (reason) {
     error.value = reason instanceof ApiError ? reason.message : '任务创建失败'
@@ -179,6 +197,7 @@ function formatBytes(value: number): string {
 
 
 watch([() => session.currentCustomerId, () => session.customerScopeMode], () => {
+  clearPollTimer()
   if (!session.isAllCustomers) {
     search.value = ''
     statusFilter.value = ''
@@ -187,15 +206,20 @@ watch([() => session.currentCustomerId, () => session.customerScopeMode], () => 
   void load()
 }, { immediate: true })
 
+onMounted(() => {
+  document.addEventListener('visibilitychange', handleVisibilityChange)
+})
+
 onBeforeUnmount(() => {
-  stopRefreshTimers.forEach((timer) => window.clearTimeout(timer))
+  clearPollTimer()
+  document.removeEventListener('visibilitychange', handleVisibilityChange)
 })
 
 </script>
 
 <template>
   <section>
-    <div class="page-heading"><div><h1>{{ greeting }}，{{ session.user?.displayName }}</h1><p>当前正在查看 {{ session.isAllCustomers ? '全部授权客户' : session.currentCustomer?.name ?? '尚未选择客户' }} 的功能与独立数据源。</p></div></div>
+    <div class="page-heading"><div><h1>{{ greeting }}，{{ session.user?.displayName }}</h1><p>当前正在查看 {{ session.isAllCustomers ? '全部授权客户' : session.currentCustomer?.name ?? '尚未选择客户' }} 的功能与独立数据源。</p></div><button class="secondary-button" type="button" :disabled="loading" @click="load()">刷新</button></div>
     <div class="metric-grid">
       <article class="metric-card metric-card--primary"><div class="metric-card__topline"><span>已登记功能</span></div><strong>{{ pagination.total }}</strong><p>代码版本共享，客户配置与数据源独立</p></article>
       <article class="metric-card"><span>满足运行条件</span><strong>{{ readyCount }}</strong><p>当前页可立即运行的功能</p></article>
@@ -210,7 +234,7 @@ onBeforeUnmount(() => {
         <article v-if="!loading && features.length === 0" :key="`empty-${displayedScope}`" class="content-card empty-state-card"><div class="empty-icon">⌘</div><h2>当前范围还没有功能</h2><p>{{ session.isAdmin ? '可以到「功能管理」登记新功能包，或把已有功能复制给当前客户。' : '请联系管理员登记功能。' }}</p></article>
         <div v-else :key="`${displayedScope}-${pagination.page}`" class="feature-grid">
           <article v-for="feature in features" :key="feature.id" class="content-card feature-card">
-            <div class="feature-card__header"><div><span v-if="session.isAllCustomers" class="customer-badge">客户：{{ feature.customerName }}</span><h2>{{ feature.name }}</h2></div><span class="status-pill" :class="feature.status === 'ACTIVE' ? 'status-pill--on' : feature.status === 'DEPENDENCY_FAILED' ? 'status-pill--danger' : 'status-pill--warn'">{{ statusCopy[feature.status] }}</span></div>
+            <div class="feature-card__header"><div><span v-if="session.isAllCustomers" class="customer-badge">客户：{{ feature.customerName }}</span><h2>{{ feature.name }}</h2></div><div class="feature-card__badges"><span v-if="feature.activeRun" class="status-pill" :class="feature.activeRun.status === 'STOPPING' ? 'status-pill--warn' : 'status-pill--ready'">{{ runStatusCopy[feature.activeRun.status] ?? feature.activeRun.status }}</span><span class="status-pill" :class="feature.status === 'ACTIVE' ? 'status-pill--on' : feature.status === 'DEPENDENCY_FAILED' ? 'status-pill--danger' : 'status-pill--warn'">{{ statusCopy[feature.status] }}</span></div></div>
             <p class="feature-card__description">{{ feature.description || '未提供功能说明' }}</p>
             <dl class="feature-facts"><div><dt>配置</dt><dd>{{ feature.configurationComplete ? '已完整设置' : '仍有必填项未设置' }}</dd></div><div><dt>数据源</dt><dd v-if="feature.dataSource">{{ feature.dataSource.filename }} · 第 {{ feature.dataSource.revisionNumber }} 版 · {{ formatBytes(feature.dataSource.size) }}</dd><dd v-else>{{ feature.dataSourceSchema ? '尚未上传' : '此功能不使用数据源' }}</dd></div></dl>
             <div class="feature-actions">

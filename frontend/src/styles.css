@@ -926,6 +926,13 @@ tbody tr:not(.detail-row):hover > td {
   font-size: 20px;
 }
 
+.feature-card__badges {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: flex-end;
+  gap: 6px;
+}
+
 .feature-card__description,
 .settings-card > header p,
 .upload-panel p,
