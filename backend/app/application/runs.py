@@ -341,27 +341,39 @@ class RunService:
                 .order_by(RunModel.queued_at, RunModel.request_id)
             ).all()
             stopped: list[dict[str, Any]] = []
+            newly_stopped = 0
+            already_stopping = 0
             for run in rows:
                 if run.status != "STOPPING" and run.stop_requested_at is None:
                     run.stop_requested_at = now
                     run.stop_reason = "USER_REQUEST"
                     run.status = "STOPPING"
+                    newly_stopped += 1
+                else:
+                    already_stopping += 1
                 stopped.append({"requestId": run.request_id, "status": run.status})
             add_audit(
                 db,
                 now=now,
                 request=request,
                 action="run.stop.bulk",
-                outcome="success" if stopped else "ignored",
+                outcome="success" if newly_stopped else "ignored",
                 actor_user_id=actor.user_id,
                 session_id=actor.session_id,
                 target_type="customer_feature",
                 target_id=feature.id,
-                details={"count": len(stopped), "requestIds": [item["requestId"] for item in stopped]},
+                details={
+                    "count": len(stopped),
+                    "newlyStoppedCount": newly_stopped,
+                    "alreadyStoppingCount": already_stopping,
+                    "requestIds": [item["requestId"] for item in stopped],
+                },
             )
             db.flush()
             return {
                 "count": len(stopped),
+                "newlyStoppedCount": newly_stopped,
+                "alreadyStoppingCount": already_stopping,
                 "runs": stopped,
                 "customerFeatureId": feature.id,
                 "featureName": feature.display_name,

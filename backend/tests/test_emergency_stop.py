@@ -6,7 +6,7 @@ import time
 
 from sqlalchemy import select
 
-from app.infrastructure.models import RunEventModel, RunModel
+from app.infrastructure.models import AuditLogModel, RunEventModel, RunModel
 from test_menu_permissions import _create_user, _operator_client
 from test_phase_b_features import upload
 from test_phase_c_runner import executable_zip, make_worker, setup_feature, wait_terminal
@@ -147,6 +147,8 @@ def test_emergency_stop_only_touches_target_feature(client, app, tmp_path):
     assert stopped.status_code == 200
     payload = stopped.get_json()
     assert payload["count"] == 1
+    assert payload["newlyStoppedCount"] == 1
+    assert payload["alreadyStoppingCount"] == 0
     assert payload["runs"][0]["requestId"] == request_a
     services = app.extensions["fcc_services"]
     with services.database.session() as db:
@@ -157,8 +159,18 @@ def test_emergency_stop_only_touches_target_feature(client, app, tmp_path):
     assert again.status_code == 200
     payload = again.get_json()
     assert payload["count"] == 1
+    assert payload["newlyStoppedCount"] == 0
+    assert payload["alreadyStoppingCount"] == 1
     assert payload["runs"][0]["requestId"] == request_a
     assert payload["runs"][0]["status"] == "STOPPING"
+
+    with services.database.session() as db:
+        audits = db.scalars(
+            select(AuditLogModel)
+            .where(AuditLogModel.action == "run.stop.bulk")
+            .order_by(AuditLogModel.id)
+        ).all()
+        assert [row.outcome for row in audits] == ["ignored", "success", "ignored"]
 
 
 def test_emergency_stop_respects_customer_scope_and_menu(client, app, tmp_path):
@@ -185,3 +197,17 @@ def test_emergency_stop_respects_customer_scope_and_menu(client, app, tmp_path):
 
     without_csrf = insider_client.post(f"/api/customer-features/{feature['id']}/runs/stop")
     assert without_csrf.status_code >= 400
+
+    no_workspace = _create_user(
+        client, csrf, username="stop-no-workspace", menu_keys=["runs"], customer_ids=(customer_id,)
+    )
+    no_ws_client, no_ws_csrf = _operator_client(app, no_workspace)
+    menu_denied = no_ws_client.post(
+        f"/api/customer-features/{feature['id']}/runs/stop", headers={"X-CSRF-Token": no_ws_csrf}
+    )
+    assert menu_denied.status_code == 403
+
+    missing = insider_client.post(
+        "/api/customer-features/nonexistent-feature-id/runs/stop", headers={"X-CSRF-Token": insider_csrf}
+    )
+    assert missing.status_code == 404

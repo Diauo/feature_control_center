@@ -58,6 +58,9 @@ class ExecutionInputs:
     config: dict[str, Any]
 
 
+_UNSET = object()
+
+
 class FeatureService:
     def __init__(
         self,
@@ -363,7 +366,13 @@ class FeatureService:
                 CustomerFeatureModel.customer_id == customer_id,
                 CustomerFeatureModel.is_deleted.is_(False),
             ).order_by(CustomerFeatureModel.display_name)).all()
-            return [self._customer_feature_dict(db, row, customer_name=customer.name) for row in rows]
+            active_runs = self._active_runs_by_feature(db, [row.id for row in rows])
+            return [
+                self._customer_feature_dict(
+                    db, row, customer_name=customer.name, active_run=active_runs.get(row.id)
+                )
+                for row in rows
+            ]
 
     def list_scoped_customer_features(
         self,
@@ -405,7 +414,13 @@ class FeatureService:
                 .offset((page - 1) * page_size)
                 .limit(page_size)
             ).all()
-            return [self._customer_feature_dict(db, feature, customer_name=name) for feature, name in rows], total
+            active_runs = self._active_runs_by_feature(db, [feature.id for feature, _ in rows])
+            return [
+                self._customer_feature_dict(
+                    db, feature, customer_name=name, active_run=active_runs.get(feature.id)
+                )
+                for feature, name in rows
+            ], total
 
     def copy_to_customers(
         self,
@@ -1149,8 +1164,30 @@ class FeatureService:
         if not actor.has_menu(*menu_keys):
             raise AuthorizationError("MENU_PERMISSION_REQUIRED", "当前账号没有访问该菜单的权限", status=403)
 
+    @staticmethod
+    def _active_runs_by_feature(db: Any, feature_ids: list[str]) -> dict[str, RunModel]:
+        if not feature_ids:
+            return {}
+        rows = db.scalars(
+            select(RunModel)
+            .where(
+                RunModel.customer_feature_id.in_(feature_ids),
+                RunModel.status.in_(ACTIVE_RUN_STATUSES),
+            )
+            .order_by(RunModel.queued_at, RunModel.request_id)
+        ).all()
+        mapping: dict[str, RunModel] = {}
+        for run in rows:
+            mapping.setdefault(run.customer_feature_id, run)
+        return mapping
+
     def _customer_feature_dict(
-        self, db: Any, feature: CustomerFeatureModel, *, customer_name: str | None = None
+        self,
+        db: Any,
+        feature: CustomerFeatureModel,
+        *,
+        customer_name: str | None = None,
+        active_run: Any = _UNSET,
     ) -> dict[str, Any]:
         version = db.get(FeatureVersionModel, feature.feature_version_id)
         if customer_name is None:
@@ -1160,15 +1197,16 @@ class FeatureService:
         config_values = {row.config_key: row for row in db.scalars(select(FeatureConfigValueModel).where(
             FeatureConfigValueModel.customer_feature_id == feature.id
         ))}
-        active_run = db.scalar(
-            select(RunModel)
-            .where(
-                RunModel.customer_feature_id == feature.id,
-                RunModel.status.in_(ACTIVE_RUN_STATUSES),
+        if active_run is _UNSET:
+            active_run = db.scalar(
+                select(RunModel)
+                .where(
+                    RunModel.customer_feature_id == feature.id,
+                    RunModel.status.in_(ACTIVE_RUN_STATUSES),
+                )
+                .order_by(RunModel.queued_at, RunModel.request_id)
+                .limit(1)
             )
-            .order_by(RunModel.queued_at, RunModel.request_id)
-            .limit(1)
-        )
         return {
             "id": feature.id,
             "customerId": feature.customer_id,
